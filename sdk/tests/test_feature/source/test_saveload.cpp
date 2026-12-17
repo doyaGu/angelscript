@@ -436,7 +436,7 @@ bool Test()
 			TEST_FAILED;
 
 		engine->ShutDownAndRelease();
-		if (bout.buffer != " (0, 0) : Error   : LoadByteCode failed. The bytecode is invalid. Number of bytes read from stream: 81\n")
+		if( !CompareMessages(bout.buffer, " (0, 0) : Error   : LoadByteCode failed. The bytecode is invalid. Number of bytes read from stream: 81\n") )
 		{
 			PRINTF("%s", bout.buffer.c_str());
 			TEST_FAILED;
