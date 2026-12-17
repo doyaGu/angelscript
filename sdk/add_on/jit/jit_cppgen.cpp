@@ -527,7 +527,7 @@ bool CJITCppGen::Generate(const char *name, std::string &out, bool direct)
 		Put(Stores(m_code.GetStoresAfter(n)));
 
 		const SJITInstr &instr = instrs[n];
-		if( instr.op == asBC_SUSPEND && !(instr.flags & JIT_INSTR_SKIP) )
+		if( instr.op == asBC_SUSPEND )
 			m_suspendChecked = true;
 		else if( MayRequestSuspend(instr) )
 			m_suspendChecked = false;
@@ -1355,9 +1355,6 @@ bool CJITCppGen::EmitInstr(asUINT idx)
 	const asDWORD *b = instr.bc;
 	asUINT pos = instr.pos;
 	const int P = AS_PTR_SIZE;
-
-	if( instr.flags & JIT_INSTR_SKIP )
-		return true;
 
 	m_pos    = pos;
 	m_sync   = Stores(m_code.GetDirtyMask(idx).AndNot(JIT_FRAME_BIT));

@@ -211,7 +211,7 @@ SJITAOTKey JIT_GetAOTKey(const CJITByteCode &code, const TJITContainerMethods *i
 	{
 		const SJITInstr &instr = instrs[n];
 		const asDWORD *bc = instr.bc;
-		hash.Add(asQWORD(instr.op) | ((instr.flags & JIT_INSTR_SKIP) ? 0x100 : 0) |
+		hash.Add(asQWORD(instr.op) |
 		         ((instr.flags & JIT_INSTR_BORROW) ? 0x200 : 0));
 		if( instr.op == asBC_CALL || instr.op == asBC_CALLINTF )
 			hash.Add(analysed.GetBorrowedArgs(n));

@@ -26,7 +26,6 @@ enum EJITInstrFlags
 	JIT_INSTR_ENTRY       = 0x02, // JitEntry instruction that gets an entry stub
 	JIT_INSTR_VR_LIVE     = 0x04, // the value register may be read after this instruction before being written
 	JIT_INSTR_BAIL        = 0x08, // the instruction must always return control to the VM
-	JIT_INSTR_SKIP        = 0x10, // the instruction has no effect and produces no code
 	JIT_INSTR_DEAD        = 0x20, // the instruction can never be reached, no code is generated for it
 	JIT_INSTR_INLINE      = 0x40, // asBC_CALL, asBC_CALLINTF, or asBC_CallPtr whose function is emitted in place, see GetInlinees
 	JIT_INSTR_BORROW      = 0x80, // asBC_RefCpyV whose reference is lent to a native script call, see AnalyseBorrows

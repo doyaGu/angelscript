@@ -1795,7 +1795,7 @@ bool CJITCodeGen::CanFoldVRAddr(asUINT idx) const
 	// in between that may give the value register to the VM
 	const std::vector<SJITInstr> &instrs = m_code->GetInstructions();
 	if( m_options.syncEveryInstr || idx + 1 >= instrs.size() ||
-		(instrs[idx + 1].flags & (JIT_INSTR_BLOCK_START | JIT_INSTR_BAIL | JIT_INSTR_SKIP | JIT_INSTR_DEAD)) ||
+		(instrs[idx + 1].flags & (JIT_INSTR_BLOCK_START | JIT_INSTR_BAIL | JIT_INSTR_DEAD)) ||
 		m_code->IsVRLiveAfter(idx + 1) )
 		return false;
 
@@ -3128,7 +3128,7 @@ bool CJITCodeGen::EmitMisc(asUINT idx)
 		if( m_options.elideSuspend )
 		{
 			// The VM executes the instruction if it has anything to do, see EmitBody
-			if( !m_suspendChecked && !(instr.flags & JIT_INSTR_SKIP) )
+			if( !m_suspendChecked )
 			{
 				Gp t = m_uc.new_gp32();
 				m_uc.load_u8(t, RegsField(offsetof(asSVMRegisters, doProcessSuspend)));
@@ -3136,7 +3136,7 @@ bool CJITCodeGen::EmitMisc(asUINT idx)
 				m_suspendChecked = true;
 			}
 		}
-		else if( !m_options.noSuspend && !(instr.flags & JIT_INSTR_SKIP) )
+		else if( !m_options.noSuspend )
 		{
 			// Only when the VM asks for it, i.e. a line callback is set or a
 			// suspension was requested, is the helper called
