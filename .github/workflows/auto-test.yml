@@ -106,7 +106,10 @@ jobs:
     - name: build angelscript & test_feature
       run: |
         cd ${{github.workspace}}/sdk/tests/test_feature/projects/cmake
-        cmake . -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+        # The standalone LLVM on the runner can be older than the Visual Studio STL accepts
+        $cc = "$env:llvmX64/clang-cl.exe" -replace '\\','/'
+        & $cc --version
+        cmake . -G Ninja "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_CXX_COMPILER=$cc"
         cmake --build . --config ${{ matrix.build_type }}
     - name: run test_feature
       run: |
@@ -191,7 +194,10 @@ jobs:
     - name: build angelscript, JIT & test_feature
       run: |
         cd ${{github.workspace}}/sdk/tests/test_feature/projects/cmake
-        cmake . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DAS_TEST_JIT=ON
+        # The standalone LLVM on the runner can be older than the Visual Studio STL accepts
+        $cc = "$env:llvmX64/clang-cl.exe" -replace '\\','/'
+        & $cc --version
+        cmake . -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_CXX_COMPILER=$cc" -DAS_TEST_JIT=ON
         cmake --build . --config Release
     - name: run test_feature
       run: |
