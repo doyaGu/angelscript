@@ -198,22 +198,9 @@ int CJITByteCode::Decode(asCScriptFunction *func)
 	}
 
 	// Second pass: resolve the branch targets, switch tables, and entry points
-	bool leading = true;
-	int entryLine = func->GetLineNumber(0, 0) & 0xFFFFF;
-	std::vector<bool> isTarget(m_instrs.size(), false);
 	for( asUINT n = 0; n < m_instrs.size(); n++ )
 	{
 		SJITInstr &instr = m_instrs[n];
-
-		// The compiler removes the SUSPEND for the first line of a function as the
-		// line callback is already invoked when the function is entered. With JIT
-		// instructions enabled a JitEntry in between stops it from doing so when
-		// the line has more than one statement, which would invoke the callback
-		// twice for the same line. Such leading SUSPENDs are skipped here
-		if( instr.op == asBC_SUSPEND && leading && (func->GetLineNumber(int(instr.pos), 0) & 0xFFFFF) == entryLine )
-			instr.flags |= JIT_INSTR_SKIP;
-		else if( instr.op != asBC_JitEntry )
-			leading = false;
 		if( IsBranch(instr.op) )
 		{
 			int targetPos = int(instr.pos) + 2 + asBC_INTARG(instr.bc);
@@ -223,7 +210,6 @@ int CJITByteCode::Decode(asCScriptFunction *func)
 			if( instr.target < 0 )
 				return asERROR;
 			m_instrs[instr.target].flags |= JIT_INSTR_BLOCK_START;
-			isTarget[instr.target] = true;
 		}
 		else if( instr.op == asBC_JMPP )
 		{
@@ -240,7 +226,6 @@ int CJITByteCode::Decode(asCScriptFunction *func)
 					return asERROR;
 				targets.push_back(m_posToInstr[targetPos]);
 				m_instrs[m_posToInstr[targetPos]].flags |= JIT_INSTR_BLOCK_START;
-				isTarget[m_posToInstr[targetPos]] = true;
 				m++;
 			}
 			if( targets.empty() )
@@ -254,21 +239,6 @@ int CJITByteCode::Decode(asCScriptFunction *func)
 
 		if( n == 0 || IsTerminator(m_instrs[n-1].op) )
 			instr.flags |= JIT_INSTR_BLOCK_START;
-	}
-
-	// A loop on the first line may start at one of the leading SUSPENDs, e.g.
-	// 'do {} while( cond );', in which case the SUSPENDs from the loop head on
-	// are its only suspend points and must be kept
-	bool inLoop = false;
-	for( asUINT n = 0; n < m_instrs.size(); n++ )
-	{
-		SJITInstr &instr = m_instrs[n];
-		if( instr.op != asBC_JitEntry && !(instr.flags & JIT_INSTR_SKIP) )
-			break;
-		if( isTarget[n] )
-			inLoop = true;
-		if( inLoop )
-			instr.flags &= ~JIT_INSTR_SKIP;
 	}
 
 	// Without entry points the function can never be entered natively, e.g.
@@ -4181,12 +4151,11 @@ void CJITByteCode::AnalyseThisFields()
 	for( asUINT n = 0; n < m_instrs.size(); n++ )
 	{
 		const SJITInstr &instr = m_instrs[n];
-		const asUINT skipped = JIT_INSTR_BAIL | JIT_INSTR_SKIP;
 		if( instr.flags & JIT_INSTR_DEAD )
 			continue;
 		if( n > 0 && instr.block != m_instrs[n - 1].block )
 			vrOffset = none;
-		if( instr.flags & skipped )
+		if( instr.flags & JIT_INSTR_BAIL )
 		{
 			vrOffset = none;
 			continue;
