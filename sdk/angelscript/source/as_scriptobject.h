@@ -135,8 +135,8 @@ public:
 
 protected:
 	mutable asCAtomic refCount;
-	mutable asBYTE    gcFlag:1;
-	mutable asBYTE    hasRefCountReachedZero:1;
+	mutable asCAtomicBool gcFlag;
+	mutable asCAtomicBool hasRefCountReachedZero;
 	bool              isDestructCalled;
 
 	// Most script classes instances won't have neither the weakRefFlags nor

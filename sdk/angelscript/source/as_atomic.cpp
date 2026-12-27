@@ -47,25 +47,26 @@ asDWORD asCAtomic::get() const
 {
 	// A very high ref count is highly unlikely. It most likely a problem with
 	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
+	asDWORD result = asAtomicLoad(value);
+	asASSERT(result < 1000000);
 
-	return value;
+	return result;
 }
 
 void asCAtomic::set(asDWORD val)
 {
 	// A very high ref count is highly unlikely. It most likely a problem with
 	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
+	asASSERT(get() < 1000000);
 
-	value = val;
+	asAtomicStore(value, val);
 }
 
 asDWORD asCAtomic::atomicInc()
 {
 	// A very high ref count is highly unlikely. It most likely a problem with
 	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
+	asASSERT(get() < 1000000);
 
 	return asAtomicInc((int&)value);
 }
@@ -74,7 +75,7 @@ asDWORD asCAtomic::atomicDec()
 {
 	// A very high ref count is highly unlikely. It most likely a problem with
 	// memory that has been overwritten or is being accessed after it was deleted.
-	asASSERT(value < 1000000);
+	asASSERT(get() < 1000000);
 
 	return asAtomicDec((int&)value);
 }
@@ -124,7 +125,7 @@ int asAtomicInc(int &value)
 
 int asAtomicDec(int &value)
 {
-	asASSERT(value > 0);
+	asASSERT(asAtomicLoad(reinterpret_cast<const asDWORD&>(value)) > 0);
 	return InterlockedDecrement((LONG*)&value);
 }
 

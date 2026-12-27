@@ -46,35 +46,16 @@ const SJITContextLayout &JIT_GetContextLayout() noexcept
 }
 #undef JIT_CTX_OFFSET
 
-// The generated code counts the references of the script objects in place, see
-// CJITByteCode::FindInPlaceRefCounts. The flags are bit fields, which have no
-// offset, so they are looked for in the memory of an object with only one set
+// Native reference counting uses the same byte flags as the engine and AOT code.
 struct SJITScriptObject : asCScriptObject
 {
 	static int RefCountOffset() { return int(offsetof(SJITScriptObject, refCount)); }
 	static asCAtomic &RefCount(asCScriptObject *obj) { return static_cast<SJITScriptObject*>(obj)->refCount; }
 	static bool HasExtra(const asCScriptObject *obj) { return static_cast<const SJITScriptObject*>(obj)->extra != 0; }
-	static int FlagByte(bool dead) { int mask; return FindFlag(dead, mask); }
-	static int FlagMask(bool dead) { int mask; FindFlag(dead, mask); return mask; }
-	static int FindFlag(bool dead, int &mask)
-	{
-		alignas(asCScriptObject) unsigned char bytes[sizeof(asCScriptObject)];
-		memset(bytes, 0, sizeof(bytes));
-		SJITScriptObject *obj = reinterpret_cast<SJITScriptObject*>(bytes);
-		if( dead )
-			obj->hasRefCountReachedZero = true;
-		else
-			obj->gcFlag = true;
-		for( int n = 0; n < int(sizeof(bytes)); n++ )
-			if( bytes[n] )
-			{
-				mask = bytes[n];
-				return n;
-			}
-		mask = 0;
-		return 0;
-	}
+	static int FlagByte(bool dead) { return int(dead ? offsetof(SJITScriptObject, hasRefCountReachedZero) : offsetof(SJITScriptObject, gcFlag)); }
+	static int FlagMask(bool) { return 1; }
 };
+static_assert(sizeof(asCAtomicBool) == sizeof(bool), "the flags are read as bytes");
 static_assert(sizeof(asCAtomic) == sizeof(asDWORD), "the reference counts are changed as 32bit integers");
 
 const SJITObjectLayout &JIT_GetObjectLayout() noexcept
@@ -118,7 +99,7 @@ static inline asCContext *GetContext(asSVMRegisters *regs)
 // Mirrors the suspend/status check the VM does after a system function call
 static inline int CheckStatusAfterSystemCall(asSVMRegisters *regs, asCContext *ctx)
 {
-	if( regs->doProcessSuspend )
+	if( asAtomicLoad(regs->doProcessSuspend) )
 	{
 		if( ctx->m_doSuspend )
 		{
@@ -225,7 +206,7 @@ template<class T> static void InvokeGeneric(asCContext *ctx, T &gen, asCScriptFu
 	asSSystemFunctionInterface *sysFunc = descr->sysFuncIntf;
 	asCScriptEngine *engine = ctx->m_engine;
 	if( sysFunc->returnAutoHandle && engine->ep.genericCallMode == 1 && regs->objectRegister )
-		engine->CallObjectMethod(regs->objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.addref);
+		engine->AddRefScriptObject(regs->objectRegister, descr->returnType.GetTypeInfo());
 
 	const asUINT cleanCount = sysFunc->cleanArgs.GetLength();
 	for( asUINT n = 0; n < cleanCount; n++ )
@@ -407,7 +388,7 @@ int JIT_AfterDirectAlloc(asSVMRegisters *regs, void *mem, void **dst) noexcept
 {
 	asCContext *ctx = GetContext(regs);
 	regs->programPointer += 2 + AS_PTR_SIZE;
-	if( regs->doProcessSuspend )
+	if( asAtomicLoad(regs->doProcessSuspend) )
 	{
 		if( ctx->m_doSuspend )
 		{
@@ -853,7 +834,7 @@ int JIT_Alloc(asSVMRegisters *regs, asCObjectType *objType, int funcId) noexcept
 
 	regs->programPointer += 2 + AS_PTR_SIZE;
 
-	if( regs->doProcessSuspend )
+	if( asAtomicLoad(regs->doProcessSuspend) )
 	{
 		if( ctx->m_doSuspend )
 		{
@@ -1113,10 +1094,14 @@ void JIT_CleanupAutoHandles(asSVMRegisters *regs, asCScriptFunction *func) noexc
 	JIT_CleanupSystemCallArgs(regs, func);
 }
 
-void JIT_AddRefObject(asSVMRegisters *regs, asCObjectType *objType, void *obj) noexcept
+void JIT_AddRefObject(asSVMRegisters *regs, asITypeInfo *objType, void *obj) noexcept
 {
-	if( obj && objType->beh.addref )
-		GetContext(regs)->m_engine->CallObjectMethod(obj, objType->beh.addref);
+	GetContext(regs)->m_engine->AddRefScriptObject(obj, objType);
+}
+
+void JIT_AddRefFunction(void *func) noexcept
+{
+	static_cast<asCScriptFunction*>(func)->AddRef();
 }
 
 void JIT_AddRefScriptObject(void *obj) noexcept
@@ -1440,94 +1425,7 @@ double JIT_uTOd(asUINT v) noexcept
 
 int JIT_Prepare(asIScriptContext *context, asIScriptFunction *function)
 {
-	asCContext *ctx = static_cast<asCContext*>(context);
-	asCScriptFunction *func = static_cast<asCScriptFunction*>(function);
-	asCScriptEngine *engine = ctx->m_engine;
-	asSVMRegisters *regs = &ctx->m_regs;
-
-	// This follows asCContext::Prepare for a context that has finished executing,
-	// which only has to reset what the execution changed. The context prepares
-	// the others, and reports the errors
-	if( func == 0 || ctx->m_status != asEXECUTION_FINISHED || func->engine != engine || !engine->isPrepared )
-		return ctx->Prepare(func);
-
-	// Only a value returned on the stack or in the object register needs to be released
-	if( ctx->m_returnValueSize || regs->objectRegister )
-		ctx->CleanReturnObject();
-
-	// Release the object of the previous method, if it is a script object
-	asCScriptFunction *prev = ctx->m_initialFunction;
-	if( prev->objectType && (prev->objectType->flags & asOBJ_SCRIPT_OBJECT) )
-	{
-		asCScriptObject *obj = *(asCScriptObject**)regs->stackFramePointer;
-		if( obj )
-			obj->Release();
-		*(asPWORD*)regs->stackFramePointer = 0;
-	}
-
-	regs->stackPointer = ctx->m_originalStackPointer;
-	ctx->m_stackIndex  = ctx->m_originalStackIndex;
-
-	if( prev != func )
-	{
-		prev->Release();
-		ctx->m_initialFunction = func;
-		func->AddRef();
-
-		// Reserve space for the arguments and return value
-		ctx->m_argumentsSize = func->GetSpaceNeededForArguments() + (func->objectType ? AS_PTR_SIZE : 0);
-		if( func->DoesReturnOnStack() )
-		{
-			ctx->m_returnValueSize = func->returnType.GetSizeInMemoryDWords();
-			ctx->m_argumentsSize += AS_PTR_SIZE;
-		}
-		else
-			ctx->m_returnValueSize = 0;
-
-		// asCContext::ReserveStackSpace is only called if the current stack block may be too small
-		asUINT stackSize = ctx->m_argumentsSize + ctx->m_returnValueSize;
-		if( func->scriptData )
-			stackSize += func->scriptData->stackNeeded;
-#ifndef WIP_16BYTE_ALIGN
-		if( ctx->m_stackBlocks.GetLength() == 0 || regs->stackPointer - (stackSize + RESERVE_STACK) < ctx->m_stackBlocks[ctx->m_stackIndex] )
-#endif
-			if( !ctx->ReserveStackSpace(stackSize) )
-				return asOUT_OF_MEMORY;
-
-		if( ctx->m_callStack.GetCapacity() < engine->ep.initCallStackSize )
-			ctx->m_callStack.AllocateNoConstruct(engine->ep.initCallStackSize * CALLSTACK_FRAME_SIZE, true);
-	}
-	ctx->m_currentFunction = func;
-
-	// Like asCContext::ClearException, but the string is only assigned if it has to be
-	if( ctx->m_exceptionString.GetLength() )
-		ctx->m_exceptionString = "";
-	ctx->m_exceptionFunction   = 0;
-	ctx->m_exceptionLine       = -1;
-	ctx->m_exceptionColumn     = -1;
-	ctx->m_exceptionSectionIdx = 0;
-
-	// The suspend and abort flags have been reset at the end of the execution
-	ctx->m_status = asEXECUTION_PREPARED;
-	regs->programPointer = 0;
-
-	regs->stackFramePointer    = regs->stackPointer - ctx->m_argumentsSize - ctx->m_returnValueSize;
-	ctx->m_originalStackPointer = regs->stackPointer;
-	ctx->m_originalStackIndex   = ctx->m_stackIndex;
-	regs->stackPointer         = regs->stackFramePointer;
-	if( ctx->m_argumentsSize )
-		memset(regs->stackPointer, 0, 4 * ctx->m_argumentsSize);
-
-	if( ctx->m_returnValueSize )
-	{
-		// The address of the location where the return value should be put
-		asDWORD *ptr = regs->stackFramePointer;
-		if( func->objectType )
-			ptr += AS_PTR_SIZE;
-		*(void**)ptr = (void*)(regs->stackFramePointer + ctx->m_argumentsSize);
-	}
-
-	return asSUCCESS;
+	return context ? static_cast<asCContext*>(context)->PrepareForReuse(function) : asINVALID_ARG;
 }
 
 // Finds the implementation of a virtual or interface method for the object, like the
@@ -1574,16 +1472,6 @@ static void EnterFromApplication(asSVMRegisters *regs, asCContext *ctx, JITFunct
 #endif
 }
 
-// Gives the number of objects known to the garbage collector like
-// asCGarbageCollector::GetStatistics, without calling it
-struct SGCObjectCount : asCGarbageCollector
-{
-	static asUINT Get(const asCGarbageCollector &gc)
-	{
-		return asUINT((gc.*&SGCObjectCount::gcNewObjects).GetLength() + (gc.*&SGCObjectCount::gcOldObjects).GetLength());
-	}
-};
-
 // The words of call states that the native calls may push, see JITFunction
 static asUINT NativeCallLimitWords(asUINT maxNativeCallDepth)
 {
@@ -1609,7 +1497,7 @@ static int ExecuteCompiled(asCContext *ctx, asCThreadLocalData *tld, asUINT limi
 
 	asUINT gcPreObjects = 0;
 	if( engine->ep.autoGarbageCollect )
-		gcPreObjects = SGCObjectCount::Get(engine->gc);
+		engine->gc.GetStatistics(&gcPreObjects, 0, 0, 0, 0);
 
 	regs->programPointer = func->scriptData->byteCode.AddressOf();
 
@@ -1627,60 +1515,9 @@ static int ExecuteCompiled(asCContext *ctx, asCThreadLocalData *tld, asUINT limi
 		code = reinterpret_cast<JITFunction>(func->scriptData->jitFunction);
 	EnterFromApplication(regs, ctx, code, callLimit);
 
-	// The VM continues where the native code has left it
-	for(;;)
-	{
-		// If an exception was raised that will be caught, then unwind the stack
-		// and move the program pointer to the catch block before proceeding
-		if( ctx->m_status == asEXECUTION_EXCEPTION && ctx->m_exceptionWillBeCaught )
-			ctx->CleanStack(true);
-		if( ctx->m_status != asEXECUTION_ACTIVE )
-			break;
-		ctx->ExecuteNext();
-	}
-
-	// A line callback may have been set during the execution
-	if( ctx->m_lineCallback )
-	{
-		ctx->CallLineCallback();
-		regs->doProcessSuspend = true;
-	}
-	else
-		regs->doProcessSuspend = false;
-
-	ctx->m_doSuspend = false;
-
-	if( engine->ep.autoGarbageCollect )
-	{
-		asUINT gcPosObjects = SGCObjectCount::Get(engine->gc);
-		if( gcPosObjects > gcPreObjects )
-			engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, gcPosObjects - gcPreObjects);
-		else if( gcPosObjects > 0 )
-			engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, 1);
-	}
-
-	activeContexts.PopLast();
-
-	if( ctx->m_status == asEXECUTION_FINISHED )
-	{
-		regs->objectType = ctx->m_initialFunction->returnType.GetTypeInfo();
-		return asEXECUTION_FINISHED;
-	}
-
-	if( ctx->m_doAbort )
-	{
-		ctx->m_doAbort = false;
-		ctx->m_status = asEXECUTION_ABORTED;
-		return asEXECUTION_ABORTED;
-	}
-
-	if( ctx->m_status == asEXECUTION_SUSPENDED )
-		return asEXECUTION_SUSPENDED;
-
-	if( ctx->m_status == asEXECUTION_EXCEPTION )
-		return asEXECUTION_EXCEPTION;
-
-	return asERROR;
+	// The engine owns the continuation and final state transition for both entries.
+	ctx->ExecuteLoop();
+	return ctx->FinishExecution(tld, gcPreObjects);
 }
 
 int JIT_Execute(asIScriptContext *context, const asIJITCompilerAbstract *compiler, asUINT maxNativeCallDepth)
@@ -1810,68 +1647,12 @@ void CJITCall::SetArgObject(asUINT arg, void *obj)
 	*reinterpret_cast<asPWORD*>(Argument(arg)) = asPWORD(obj);
 }
 
-// Like JIT_Prepare, for a context that has finished executing the function
+// Preparation has one owner in the engine; only the cached argument frame is local.
 int CJITCall::Prepare()
 {
-	asCContext *ctx = static_cast<asCContext*>(m_ctx);
-	asCScriptFunction *func = static_cast<asCScriptFunction*>(m_func);
-	if( ctx == 0 || ctx->m_status != asEXECUTION_FINISHED || ctx->m_initialFunction != func )
-	{
-		int result = JIT_Prepare(m_ctx, m_func);
-		m_arguments = result >= 0 ? ctx->m_regs.stackFramePointer : 0;
-		if( m_returnOnStack )
-			m_returnObject = result >= 0 ? reinterpret_cast<void**>(m_arguments + (func->objectType ? AS_PTR_SIZE : 0)) : 0;
-		return result;
-	}
-	asSVMRegisters *regs = &ctx->m_regs;
-
-	if( ctx->m_returnValueSize || regs->objectRegister )
-		ctx->CleanReturnObject();
-	if( func->objectType && (func->objectType->flags & asOBJ_SCRIPT_OBJECT) )
-	{
-		asCScriptObject *obj = *(asCScriptObject**)regs->stackFramePointer;
-		if( obj )
-			obj->Release();
-		*(asPWORD*)regs->stackFramePointer = 0;
-	}
-
-	// The function hasn't changed, so neither have the sizes, the stack, and the call stack
-	regs->stackPointer = ctx->m_originalStackPointer;
-	ctx->m_stackIndex  = ctx->m_originalStackIndex;
-	ctx->m_currentFunction = func;
-
-	// An exception that was caught leaves its information for the application to read
-	// until the next preparation, like asCContext::ClearException does
-	if( ctx->m_exceptionFunction )
-	{
-		if( ctx->m_exceptionString.GetLength() )
-			ctx->m_exceptionString = "";
-		ctx->m_exceptionFunction   = 0;
-		ctx->m_exceptionLine       = -1;
-		ctx->m_exceptionColumn     = -1;
-		ctx->m_exceptionSectionIdx = 0;
-	}
-
-	ctx->m_status = asEXECUTION_PREPARED;
-	regs->programPointer = 0;
-
-	regs->stackFramePointer = regs->stackPointer - ctx->m_argumentsSize - ctx->m_returnValueSize;
-	regs->stackPointer      = regs->stackFramePointer;
-	if( ctx->m_argumentsSize )
-		memset(regs->stackPointer, 0, 4 * ctx->m_argumentsSize);
-
-	if( ctx->m_returnValueSize )
-	{
-		asDWORD *ptr = regs->stackFramePointer;
-		if( func->objectType )
-			ptr += AS_PTR_SIZE;
-		*(void**)ptr = (void*)(regs->stackFramePointer + ctx->m_argumentsSize);
-	}
-	m_arguments = regs->stackFramePointer;
-	if( m_returnOnStack )
-		m_returnObject = reinterpret_cast<void**>(m_arguments + (func->objectType ? AS_PTR_SIZE : 0));
-
-	return asSUCCESS;
+	int result = JIT_Prepare(m_ctx, m_func);
+	m_arguments = result >= 0 ? static_cast<asCContext*>(m_ctx)->m_regs.stackFramePointer : 0;
+	return result;
 }
 
 // Like JIT_Execute, for the function the call is bound to if it is a compiled script

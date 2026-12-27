@@ -318,7 +318,8 @@ void   JIT_CleanupAutoHandles(asSVMRegisters *regs, asCScriptFunction *func) noe
 
 // Adds the reference of a handle returned by a direct system call whose declaration
 // uses @+. The object may be null
-void   JIT_AddRefObject(asSVMRegisters *regs, asCObjectType *objType, void *obj) noexcept;
+void   JIT_AddRefObject(asSVMRegisters *regs, asITypeInfo *objType, void *obj) noexcept;
+void   JIT_AddRefFunction(void *func) noexcept;
 
 // The rare paths of the reference counts of script objects changed in place. The
 // registers must have been synced, as Release may execute the destructor

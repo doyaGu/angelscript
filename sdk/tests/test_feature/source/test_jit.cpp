@@ -24,6 +24,9 @@
 namespace TestJIT
 {
 
+bool TestRegressions();
+bool TestAOTContracts();
+
 // The text of a log file of the JIT compiler, which is closed then
 static std::string ReadLog(FILE *log)
 {
@@ -5747,11 +5750,14 @@ namespace Profiles
 		if( jit )
 		{
 			recompiled = jit->GetStatistics().functionsRecompiled - recompiled;
-			asUINT expected = inlining && configs[config].inlineSize > 0 &&
-			                  configs[config].calls == 0 && configs[config].iterations == 0 ? 1 : 0;
-			if( recompiled != expected )
+			asUINT maximum = inlining && configs[config].inlineSize > 0 ? 1 : 0;
+			asUINT minimum = configs[config].calls == 0 && configs[config].iterations == 0 ? maximum : 0;
+			// Concurrent entries can reach the deferred call threshold before any
+			// thread records gs.area in the VM. That first compilation then needs
+			// one specialization; a snapshot taken after the call needs none.
+			if( recompiled < minimum || recompiled > maximum )
 			{
-				PRINTF("profiles %s: the threads compiled %u functions again instead of %u\n", name, recompiled, expected);
+				PRINTF("profiles %s: the threads compiled %u functions again, expected %u..%u\n", name, recompiled, minimum, maximum);
 				TEST_FAILED;
 			}
 		}
@@ -7810,6 +7816,9 @@ static bool TestMemberPointers()
 bool Test()
 {
 	bool fail = false;
+	const char *only = getenv("AS_TEST_JIT_ONLY");
+	if( only && strcmp(only, "aot-contracts") == 0 )
+		return TestAOTContracts();
 
 	// The JIT specific tests are meaningless when the JIT is disabled, or only takes
 	// the functions generated ahead of time
@@ -7818,6 +7827,10 @@ bool Test()
 		return false;
 
 	// Each engine gets the JIT compiler through CreateEngineWithJit
+	fail = TestRegressions() || fail;
+	if( only && strcmp(only, "regressions") == 0 )
+		return fail;
+	fail = TestAOTContracts() || fail;
 	asIScriptEngine *engine;
 
 	engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);

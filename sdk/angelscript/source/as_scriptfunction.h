@@ -313,7 +313,7 @@ public:
 
 	mutable asCAtomic            externalRefCount; // Used for external referneces
 	        asCAtomic            internalRefCount; // Used for internal references
-	mutable bool                 gcFlag;
+	mutable asCAtomicBool        gcFlag;
 	asCScriptEngine             *engine;
 	asCModule                   *module;
 

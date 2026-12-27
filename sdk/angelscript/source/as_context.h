@@ -50,6 +50,7 @@ BEGIN_AS_NAMESPACE
 
 class asCScriptFunction;
 class asCScriptEngine;
+class asCThreadLocalData;
 
 class asCContext : public asIScriptContext
 {
@@ -174,6 +175,12 @@ public:
 	void CallScriptFunction(asCScriptFunction *func);
 	void CallInterfaceMethod(asCScriptFunction *func);
 	void PrepareScriptFunction();
+	// Shared by the VM and native host entries. PrepareForReuse has a fast path
+	// for a finished context; PrepareFunction owns the common preparation state.
+	int PrepareForReuse(asIScriptFunction *func);
+	int PrepareFunction(asIScriptFunction *func);
+	void ExecuteLoop();
+	int FinishExecution(asCThreadLocalData *tld, asUINT gcPreObjects);
 
 	void SetProgramPointer();
 
@@ -194,9 +201,9 @@ public:
 	asCScriptEngine *m_engine;
 
 	asEContextState m_status;
-	bool            m_doSuspend;
-	bool            m_doAbort;
-	bool            m_externalSuspendRequest;
+	asCAtomicBool   m_doSuspend;
+	asCAtomicBool   m_doAbort;
+	asCAtomicBool   m_externalSuspendRequest;
 
 	asCScriptFunction *m_currentFunction;
 	asCScriptFunction *m_callingSystemFunction;

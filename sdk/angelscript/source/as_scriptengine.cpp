@@ -5314,6 +5314,18 @@ asCObjectType *asCScriptEngine::GetObjectTypeFromTypeId(int typeId) const
 	return CastToObjectType(dt.GetTypeInfo());
 }
 
+// COPY keeps a rounded dword count for bytecode compatibility, but a host POD
+// object need not have padding to that boundary. All executors use its exact size.
+asUINT asCScriptEngine::GetCopySize(const asDWORD *instruction) const
+{
+	int typeId = asBC_INTARG(instruction);
+	if( typeId & asTYPEID_OBJHANDLE )
+		return AS_PTR_SIZE * 4;
+	asCObjectType *type = GetObjectTypeFromTypeId(typeId);
+	asASSERT(type != 0);
+	return type ? asUINT(type->size) : asBC_WORDARG0(instruction) * 4;
+}
+
 void asCScriptEngine::RemoveFromTypeIdMap(asCTypeInfo *type)
 {
 	ACQUIREEXCLUSIVE(engineRWLock);

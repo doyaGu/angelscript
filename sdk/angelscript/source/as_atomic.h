@@ -43,8 +43,89 @@
 #define AS_ATOMIC_H
 
 #include "as_config.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 BEGIN_AS_NAMESPACE
+
+// Suspend can be requested from another thread, including AS_NO_THREADS builds.
+// Keep the public VM register layout unchanged and use atomic byte accesses in
+// the interpreter and AOT code. Generated native code uses single-byte loads.
+inline bool asAtomicLoad(const bool &value)
+{
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ * 100 + __GNUC_MINOR__ >= 407))
+	return __atomic_load_n(&value, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+	return _InterlockedCompareExchange8((volatile char*)&value, 0, 0) != 0;
+#elif defined(__GNUC__)
+	return __sync_val_compare_and_swap(const_cast<bool*>(&value), false, false);
+#else
+	asAcquireExclusiveLock();
+	bool result = value;
+	asReleaseExclusiveLock();
+	return result;
+#endif
+}
+
+inline void asAtomicStore(bool &value, bool desired)
+{
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ * 100 + __GNUC_MINOR__ >= 407))
+	__atomic_store_n(&value, desired, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+	_InterlockedExchange8((volatile char*)&value, desired ? 1 : 0);
+#elif defined(__GNUC__)
+	while( !__sync_bool_compare_and_swap(&value, !desired, desired) && asAtomicLoad(value) != desired ) {}
+#else
+	asAcquireExclusiveLock();
+	value = desired;
+	asReleaseExclusiveLock();
+#endif
+}
+
+class asCAtomicBool
+{
+public:
+	asCAtomicBool() : value(false) {}
+	operator bool() const { return asAtomicLoad(value); }
+	asCAtomicBool &operator=(bool desired) { asAtomicStore(value, desired); return *this; }
+private:
+	bool value;
+	asCAtomicBool(const asCAtomicBool &);
+	asCAtomicBool &operator=(const asCAtomicBool &);
+};
+
+inline asDWORD asAtomicLoad(const asDWORD &value)
+{
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ * 100 + __GNUC_MINOR__ >= 407))
+	return __atomic_load_n(&value, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+	return asDWORD(_InterlockedCompareExchange((volatile long*)&value, 0, 0));
+#elif defined(__GNUC__)
+	return __sync_val_compare_and_swap(const_cast<asDWORD*>(&value), 0, 0);
+#else
+	asAcquireExclusiveLock();
+	asDWORD result = value;
+	asReleaseExclusiveLock();
+	return result;
+#endif
+}
+
+inline void asAtomicStore(asDWORD &value, asDWORD desired)
+{
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ * 100 + __GNUC_MINOR__ >= 407))
+	__atomic_store_n(&value, desired, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+	_InterlockedExchange((volatile long*)&value, long(desired));
+#elif defined(__GNUC__)
+	asDWORD previous;
+	do { previous = asAtomicLoad(value); } while( !__sync_bool_compare_and_swap(&value, previous, desired) );
+#else
+	asAcquireExclusiveLock();
+	value = desired;
+	asReleaseExclusiveLock();
+#endif
+}
 
 class asCAtomic
 {

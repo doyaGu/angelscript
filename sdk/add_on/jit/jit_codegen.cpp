@@ -3,6 +3,7 @@
 
 // For the size of the variables, which the stack starts below
 #include "as_scriptfunction.h"
+#include "as_scriptengine.h"
 
 #include <stddef.h>
 #include <assert.h>
@@ -2589,7 +2590,7 @@ bool CJITCodeGen::EmitLoadStore(const SJITInstr &instr)
 			m_uc.j(bail, test_z(d));
 			m_uc.j(bail, test_z(s));
 
-			asUINT bytes = asBC_WORDARG0(bc) * 4;
+			asUINT bytes = m_code->GetFunction()->engine->GetCopySize(bc);
 			if( bytes <= 64 )
 			{
 				asUINT off = 0;
@@ -2598,10 +2599,17 @@ bool CJITCodeGen::EmitLoadStore(const SJITInstr &instr)
 					Copy64(Addr(d, off), Addr(s, off));
 					off += 8;
 				}
-				while( off < bytes )
+				while( bytes - off >= 4 )
 				{
 					Copy32(Addr(d, off), Addr(s, off));
 					off += 4;
+				}
+				while( off < bytes )
+				{
+					Gp byte = m_uc.new_gp32();
+					m_uc.load_u8(byte, Addr(s, off));
+					m_uc.store_u8(Addr(d, off), byte);
+					off++;
 				}
 			}
 			else

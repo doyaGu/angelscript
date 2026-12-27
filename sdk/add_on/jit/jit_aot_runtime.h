@@ -140,7 +140,7 @@ inline asDWORD aot_set16(asDWORD v) { return asWORD(v); }
 // The requests to suspend, which the loops read on every iteration. The code
 // keeps the variables in registers there, so nothing else would make the compiler
 // read the flag again
-#define AOT_SUSPENDING() (*(volatile bool*)&regs->doProcessSuspend)
+#define AOT_SUSPENDING() asAtomicLoad(regs->doProcessSuspend)
 
 // Constants given by their bits, and the bits of the values
 inline float aot_f32bits(asDWORD bits)
@@ -269,7 +269,7 @@ struct SAOTScriptObject : asCScriptObject
 	{
 		SAOTScriptObject *o = static_cast<SAOTScriptObject*>(obj);
 		o->gcFlag = false;
-		if( *Count(o) <= 1 )
+		if( o->refCount.get() <= 1 )
 			return false;
 		if( Dec(o) == 0 )
 		{

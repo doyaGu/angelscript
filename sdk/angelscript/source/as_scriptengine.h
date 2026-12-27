@@ -297,6 +297,7 @@ public:
 	int                GetTypeIdFromDataType(const asCDataType &dt) const;
 	asCDataType        GetDataTypeFromTypeId(int typeId) const;
 	asCObjectType     *GetObjectTypeFromTypeId(int typeId) const;
+	asUINT             GetCopySize(const asDWORD *instruction) const;
 	void               RemoveFromTypeIdMap(asCTypeInfo *type);
 
 	bool               IsTemplateType(const char *name) const;

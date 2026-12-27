@@ -43,6 +43,39 @@ bool Test()
 	asIScriptModule *mod;
 	asIScriptEngine *engine;
 
+	// The default expression is parsed from a buffer ending immediately after
+	// the member name. Template lookahead must not read past that buffer.
+	{
+		engine = asCreateScriptEngine();
+		engine->SetMessageCallback(asMETHOD(CBufferedOutStream, Callback), &bout, asCALL_THISCALL);
+		mod = engine->GetModule("test", asGM_ALWAYS_CREATE);
+		mod->AddScriptSection("test",
+			"class Value { int member = 42; }\n"
+			"Value value;\n"
+			"int read(int arg = value.member) { return arg; }\n"
+			"int main() { return read(); }\n");
+		r = mod->Build();
+		if (r < 0)
+			TEST_FAILED;
+		else
+		{
+			asIScriptContext *ctx = engine->CreateContext();
+			r = ctx->Prepare(mod->GetFunctionByDecl("int main()"));
+			if (r < 0)
+				TEST_FAILED;
+			r = ctx->Execute();
+			if (r != asEXECUTION_FINISHED || ctx->GetReturnDWord() != 42)
+				TEST_FAILED;
+			ctx->Release();
+		}
+		if (bout.buffer != "")
+		{
+			PRINTF("%s", bout.buffer.c_str());
+			TEST_FAILED;
+		}
+		engine->ShutDownAndRelease();
+	}
+
 	// Test default arg after expression with index property accessor
 	// Reported by Phong Ba
 	SKIP_ON_MAX_PORT

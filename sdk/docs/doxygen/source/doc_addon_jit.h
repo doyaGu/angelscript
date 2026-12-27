@@ -818,6 +818,24 @@ name contains the filter string given to \ref CJITCompiler::SetLogFile.
 
 \section doc_addon_jit_4 How it works
 
+The native and C++ backends use the same registered-call description, produced by
+JIT_DescribeSystemCall in jit_call.cpp. It records the calling convention, implicit
+object and return arguments, exact value sizes, script-stack offsets, and ownership
+actions. Each backend checks its own ABI capabilities before lowering the call.
+The AOT key includes this description's portable fields, never engine-local function
+or behaviour addresses. Changes to the generated-code contract invalidate old AOT
+tables through JIT_AOT_FORMAT_VERSION.
+
+POD copies use asCScriptEngine::GetCopySize in all three executors. The COPY
+instruction retains its rounded dword count for bytecode compatibility, while the
+registered type supplies the exact byte count used for memory access and AOT keys.
+
+Context preparation, exception continuation, and execution finalization belong to
+asCContext. The interpreter, CJITCompiler host entry, and CJITCall all use these
+transitions; the JIT runtime only handles entering native code and its call limit.
+Suspend requests and reference-counting flags use atomic accesses in engine and
+AOT C++ code without changing the public asSVMRegisters layout.
+
 Each script function is compiled to one native function with the signature of
 \ref asJITFunction. The argument stored in the JitEntry instructions is the index
 of the entry point, and the native function starts by jumping to the code for that

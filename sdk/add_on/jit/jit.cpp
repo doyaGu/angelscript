@@ -111,6 +111,7 @@ struct CJITCompiler::SImpl
 		asJITFunction                      wrapper;
 		asJITFunction                      base;   // where the code of the wrapper was added to the runtime
 		SJITProfile                        vmProfile; // call targets seen while this function is interpreted
+		std::mutex                         vmProfileMutex; // protects VM samples and their compilation snapshot
 		std::map<const asDWORD*, SJITSeenClasses*> vmClassCalls; // cells by the address after asBC_CALLINTF
 		std::map<const asDWORD*, std::pair<SJITSeenFunctions*, int> > vmFunctionCalls; // cells and variables by the address after asBC_CallPtr
 		std::atomic<bool>                   profilesVMCalls;
@@ -628,6 +629,7 @@ void CJITCompiler::SImpl::NoteVMCall(asSVMRegisters *regs)
 	if( found == functionEntries.end() )
 		return;
 	SEntry *entry = found->second;
+	std::lock_guard<std::mutex> profileLock(entry->vmProfileMutex);
 	if( !entry->profilesVMCalls.load(std::memory_order_acquire) )
 		return;
 
@@ -1247,7 +1249,16 @@ JITFunction CJITCompiler::SImpl::TierUp(SEntry *entry, bool exact)
 
 	CJITByteCode code;
 	asJITFunction jitFunc = 0;
-	const SJITProfile *vmProfile = entry->profilesVMCalls.load(std::memory_order_acquire) ? &entry->vmProfile : 0;
+	SJITProfile snapshot;
+	const SJITProfile *vmProfile = 0;
+	{
+		std::lock_guard<std::mutex> profileLock(entry->vmProfileMutex);
+		if( entry->profilesVMCalls.load(std::memory_order_acquire) )
+		{
+			snapshot = entry->vmProfile;
+			vmProfile = &snapshot;
+		}
+	}
 	bool ok = code.Decode(func) >= 0 && Compile(func, code, IsLogged(func), &jitFunc, COMPILE_FIRST, 0, exact, false, vmProfile) >= 0;
 
 	std::lock_guard<std::mutex> lock(mutex);

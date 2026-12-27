@@ -1,5 +1,6 @@
 #include "jit_codegen.h"
 #include "jit_runtime.h"
+#include "jit_call.h"
 
 // The engine internals are only inspected at compile time, to know the object
 // type flags and the calling conventions of the registered functions
@@ -43,9 +44,6 @@ static Mem PtrAt(const Mem &mem, int n)
 // assign that argument the register, see EmitDirectSystemCall
 #if defined(AS_X64_MSVC) || defined(AS_X64_GCC) || defined(AS_X64_MINGW) || (defined(AS_X86) && defined(_MSC_VER))
 #define JIT_HIDDEN_RETURN_POINTER
-#if defined(_MSC_VER)
-#define JIT_HIDDEN_RETURN_POINTER_AFTER_THIS
-#endif
 #elif defined(AS_ARM64)
 #define JIT_HIDDEN_RETURN_POINTER_X8
 #endif
@@ -2075,179 +2073,63 @@ void CJITCodeGen::EmitLengthQuery(asUINT idx, const SJITIndexerCall &query)
 bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 {
 	const SJITInstr &instr = m_code->GetInstructions()[idx];
-	asCScriptEngine *engine = m_code->GetFunction()->engine;
-	if( funcId < 0 || asUINT(funcId) >= engine->scriptFunctions.GetLength() )
+	SJITSystemCall plan;
+	if( !JIT_DescribeSystemCall(m_code->GetFunction()->engine, funcId, plan) )
 		return false;
-
-	asCScriptFunction *descr = engine->scriptFunctions[funcId];
-	if( descr == 0 || descr->funcType != asFUNC_SYSTEM || descr->sysFuncIntf == 0 )
-		return false;
+	asCScriptFunction *descr = plan.function;
+	asCScriptEngine *engine = descr->engine;
 	asSSystemFunctionInterface *sysFunc = descr->sysFuncIntf;
+	const asCDataType &rt = descr->returnType;
+	const bool thisFromStack = plan.thisFromStack, auxiliaryThis = plan.auxiliaryThis, virtualThis = plan.virtualThis;
+	const bool objFirst = plan.obj == SJITSystemCall::OBJ_FIRST, objLast = plan.obj == SJITSystemCall::OBJ_LAST;
+	CallConvId conv = !Is64Bit() && plan.stdCall ? CallConvId::kStdCall : CallConvId::kCDecl;
+#ifdef JIT_X86_THISCALL
+	if( plan.nativeThis ) conv = CallConvId::kThisCall;
+#endif
+	const bool cleanupValues = plan.cleanupValues;
 
-	// Calling convention. The object on the script stack and the native method's
-	// this pointer aren't always the same: functor methods use auxiliary as this
-	// and pass the script object as an ordinary first or last argument.
-	bool thisFromStack = false, auxiliaryThis = false, virtualThis = false;
-	bool objFirst = false, objLast = false;
-	CallConvId conv = CallConvId::kCDecl;
-	switch( sysFunc->callConv )
-	{
-	case ICC_CDECL:
-		break;
-	case ICC_STDCALL:
-		if( !Is64Bit() ) conv = CallConvId::kStdCall;
-		break;
-	case ICC_THISCALL:
-		if( sysFunc->auxiliary )
-			auxiliaryThis = true;
-		else
-			thisFromStack = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-#ifdef GNU_STYLE_VIRTUAL_METHOD
-	case ICC_VIRTUAL_THISCALL:
-		thisFromStack = true;
-		virtualThis = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-#endif
-	case ICC_CDECL_OBJFIRST:
-		objFirst = true;
-		break;
-	case ICC_CDECL_OBJLAST:
-		objLast = true;
-		break;
-	case ICC_THISCALL_OBJFIRST:
-		if( !sysFunc->auxiliary )
-			return false;
-		auxiliaryThis = true;
-		objFirst = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-	case ICC_THISCALL_OBJLAST:
-		if( !sysFunc->auxiliary )
-			return false;
-		auxiliaryThis = true;
-		objLast = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-#ifdef GNU_STYLE_VIRTUAL_METHOD
-	case ICC_VIRTUAL_THISCALL_OBJFIRST:
-		if( !sysFunc->auxiliary )
-			return false;
-		auxiliaryThis = true;
-		virtualThis = true;
-		objFirst = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-	case ICC_VIRTUAL_THISCALL_OBJLAST:
-		if( !sysFunc->auxiliary )
-			return false;
-		auxiliaryThis = true;
-		virtualThis = true;
-		objLast = true;
-#if defined(JIT_X86_THISCALL)
-		conv = CallConvId::kThisCall;
-#endif
-		break;
-#endif
-	default:
-		return false;
-	}
-
-	// The engine applies these adjustments only to method objects. Functor methods
-	// have two object pointers with less useful registration semantics, so retain
-	// their existing fallback when either pointer would need adjustment.
-	if( (sysFunc->compositeOffset || sysFunc->isCompositeIndirect || sysFunc->baseOffset) && !thisFromStack )
-		return false;
-	// Auxiliary objects only have defined direct-call semantics for class methods.
-	if( sysFunc->auxiliary && !auxiliaryThis )
-		return false;
-	int cleanupCount = JIT_GetSystemCallCleanupCount(descr, true);
-	if( cleanupCount < 0 )
-		return false;
-	bool cleanupValues = sysFunc->takesObjByVal;
-
-	// Return value. A value type returned by value is stored at the location that the
-	// caller put on the stack, either by the function itself through the hidden pointer,
-	// or from the registers it was returned in. RET_PARTS is an object returned in up to
-	// four registers, which hold retPartSize bytes of it each, in turn
+	// Only physical lowering is backend-specific. Types, sizes and ownership
+	// actions have already been validated by the shared description.
 	enum { RET_VOID, RET_I32, RET_I64, RET_F32, RET_F64, RET_PTR, RET_HANDLE, RET_PARTS } retKind;
 	TypeId retType;
-	const asCDataType &rt = descr->returnType;
-	bool retOnStack = descr->DoesReturnOnStack();
-	bool retInMemory = retOnStack && sysFunc->hostReturnInMemory;
-	int expectedRetSize;
-	int retSize = retOnStack ? rt.GetSizeInMemoryBytes() : 0;
-	int retParts = 0, retPartSize = 8;
-	bool retPartsFloat = false;
-#ifdef AS_ARM64
-	// AArch64 returns an aggregate of up to four floats or doubles in a floating point
-	// register each, e.g. three floats in s0, s1 and s2. hostReturnFloat doesn't tell
-	// them, as the engine only sets it where the objects are split by the types of their
-	// members, and as_callfunc_arm64.cpp looks at the flags of the type instead, also
-	// for those of three or four doubles that the engine takes to be returned in memory
-	const asQWORD retFlags = retOnStack ? rt.GetTypeInfo()->flags : 0;
-	if( (retFlags & asOBJ_APP_CLASS_ALLFLOATS) && !(retFlags & COMPLEX_MASK) &&
-		retSize <= 4 * ((retFlags & asOBJ_APP_CLASS_ALIGN8) ? 8 : 4) )
-	{
-		retPartSize = (retFlags & asOBJ_APP_CLASS_ALIGN8) ? 8 : 4;
-		if( retSize % retPartSize )
-			return false;
-		retParts = retSize / retPartSize;
-		retPartsFloat = true;
-		retInMemory = false;
-	}
-	else
-#endif
-#if defined(AS_X64_GCC) || defined(AS_ARM64)
-	// The other objects of 9 to 16 bytes that aren't returned in memory come in two
-	// registers, rax and rdx or x0 and x1, or xmm0 and xmm1 if the engine says they
-	// hold floats
-	if( retOnStack && !retInMemory && (sysFunc->hostReturnSize == 3 || sysFunc->hostReturnSize == 4) )
-	{
-		retParts = 2;
-		retPartsFloat = sysFunc->hostReturnFloat;
-	}
-#endif
-	// The hidden pointer is passed like an argument, or in x8 on AArch64
+	const bool retOnStack = plan.retOnStack, retInMemory = plan.retInMemory;
+	const int retSize = plan.retBytes, retParts = plan.retParts, retPartSize = plan.retPartSize;
+	const bool retPartsFloat = plan.ret == SJITSystemCall::VALUE_F32 || plan.ret == SJITSystemCall::VALUE_F64;
 	bool retInX8 = false;
 #if defined(JIT_HIDDEN_RETURN_POINTER_X8)
 	retInX8 = retInMemory;
 #elif !defined(JIT_HIDDEN_RETURN_POINTER)
-	if( retInMemory )
-		return false;
+	if( retInMemory ) return false;
 #endif
-	if( retParts )                                               { retKind = RET_PARTS;  retType = !retPartsFloat ? TypeId::kInt64 : retPartSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64; expectedRetSize = sysFunc->hostReturnSize; }
-	else if( retInMemory )                                       { retKind = RET_VOID;   retType = TypeId::kVoid;    expectedRetSize = AS_PTR_SIZE; }
-	else if( retOnStack && sysFunc->hostReturnSize == 1 )        { retKind = sysFunc->hostReturnFloat ? RET_F32 : RET_I32; retType = sysFunc->hostReturnFloat ? TypeId::kFloat32 : TypeId::kInt32; expectedRetSize = 1; }
-	else if( retOnStack && sysFunc->hostReturnSize == 2 )        { retKind = sysFunc->hostReturnFloat ? RET_F64 : RET_I64; retType = sysFunc->hostReturnFloat ? TypeId::kFloat64 : TypeId::kInt64; expectedRetSize = 2; }
-	else if( retOnStack )                                        return false;
-	else if( rt.GetTokenType() == ttVoid && !rt.IsReference() )  { retKind = RET_VOID;   retType = TypeId::kVoid;    expectedRetSize = 0; }
-	else if( rt.IsReference() )                                  { retKind = RET_PTR;    retType = TypeId::kUIntPtr; expectedRetSize = AS_PTR_SIZE; }
-	else if( rt.IsObjectHandle() )                               { retKind = RET_HANDLE; retType = TypeId::kUIntPtr; expectedRetSize = AS_PTR_SIZE; }
-	else if( rt.IsObject() || rt.IsFuncdef() )                   return false;
-	else if( rt.IsFloatType() )                                  { retKind = RET_F32;    retType = TypeId::kFloat32; expectedRetSize = 1; }
-	else if( rt.IsDoubleType() )                                 { retKind = RET_F64;    retType = TypeId::kFloat64; expectedRetSize = 2; }
-	else if( rt.GetSizeOnStackDWords() == 2 )                    { retKind = RET_I64;    retType = TypeId::kInt64;   expectedRetSize = 2; }
-	else                                                         { retKind = RET_I32;    retType = TypeId::kInt32;   expectedRetSize = 1; }
-	if( sysFunc->returnAutoHandle && retKind != RET_HANDLE )
-		return false;
+	if( retParts )
+	{
+		retKind = RET_PARTS;
+		retType = !retPartsFloat ? TypeId::kInt64 : retPartSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64;
+	}
+	else switch( plan.ret )
+	{
+	case SJITSystemCall::VALUE_VOID: retKind = RET_VOID; retType = TypeId::kVoid; break;
+	case SJITSystemCall::VALUE_I32: retKind = RET_I32; retType = TypeId::kInt32; break;
+	case SJITSystemCall::VALUE_I64: retKind = RET_I64; retType = TypeId::kInt64; break;
+	case SJITSystemCall::VALUE_F32: retKind = RET_F32; retType = TypeId::kFloat32; break;
+	case SJITSystemCall::VALUE_F64: retKind = RET_F64; retType = TypeId::kFloat64; break;
+	case SJITSystemCall::VALUE_PTR: retKind = RET_PTR; retType = TypeId::kUIntPtr; break;
+	case SJITSystemCall::VALUE_HANDLE: retKind = RET_HANDLE; retType = TypeId::kUIntPtr; break;
+	default: return false;
+	}
 	SDirectBehaviour returnAddRef;
-	if( sysFunc->returnAutoHandle && !GetDirectBehaviour(CastToObjectType(rt.GetTypeInfo())->beh.addref, returnAddRef) )
-		return false;
-	if( sysFunc->hostReturnSize != expectedRetSize || (retKind != RET_PARTS && sysFunc->hostReturnFloat != (retKind == RET_F32 || retKind == RET_F64)) )
-		return false;
+	if( plan.returnAutoHandle )
+	{
+		if( plan.returnFuncdef )
+		{
+			returnAddRef.func = (const void*)JIT_AddRefFunction;
+			returnAddRef.thisOffset = 0;
+			returnAddRef.isVirtual = false;
+			returnAddRef.conv = CallConvId::kCDecl;
+		}
+		else if( !GetDirectBehaviour(CastToObjectType(rt.GetTypeInfo())->beh.addref, returnAddRef) )
+			return false;
+	}
 	// The float or double is returned in the register that the copy after the call
 	// reads, see CJITByteCode::FindFloatReturns
 	int floatReader = !retOnStack && (retKind == RET_F32 || retKind == RET_F64) ? m_code->GetFloatReaderAfter(idx) : -1;
@@ -2259,48 +2141,46 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 	bool hasStackObj = thisFromStack || objFirst || objLast;
 	bool hasThis = thisFromStack || auxiliaryThis;
 	int retOff = hasStackObj ? AS_PTR_SIZE : 0;
-	int firstArg = retOff + (retOnStack ? AS_PTR_SIZE : 0);
-	int stackPos = firstArg;
-	asUINT cleanIdx = 0;
-	for( asUINT n = 0; n < descr->parameterTypes.GetLength(); n++ )
+	for( size_t n = 0; n < plan.args.size(); n++ )
 	{
-		const asCDataType &pt = descr->parameterTypes[n];
+		const SJITSystemCall::SArgument &input = plan.args[n];
 		SArg arg = {};
-		arg.stackOff = stackPos;
-		arg.autoHandle = !cleanupValues && n < sysFunc->paramAutoHandles.GetLength() &&
-		                 sysFunc->paramAutoHandles[n];
-		if( pt.GetTokenType() == ttQuestion )
+		arg.stackOff = input.stackOffset;
+		arg.autoHandle = input.autoHandle;
+		arg.valueFloat = input.floating;
+		if( input.bytes )
 		{
-			// A variable-type parameter is passed to the application as two arguments:
-			// its address followed by the runtime type id.
-			if( arg.autoHandle )
-				return false;
-			arg.kind = ARG_PTR;
-			arg.type = TypeId::kUIntPtr;
-			args.push_back(arg);
-			arg.kind = ARG_I32;
-			arg.type = TypeId::kInt32;
-			arg.stackOff += AS_PTR_SIZE;
-			args.push_back(arg);
-			stackPos += AS_PTR_SIZE + 1;
-			continue;
-		}
-		else if( pt.IsReference() || pt.IsObjectHandle() || pt.IsFuncdef() ) { arg.kind = ARG_PTR; arg.type = TypeId::kUIntPtr; stackPos += AS_PTR_SIZE; }
-		else if( pt.IsObject() )
-		{
-			int hfaPartSize = 0;
-			int valueSize = JIT_GetInlineValueArgSize(descr, n, &arg.valueFloat, &hfaPartSize);
-			if( valueSize > 0 )
+			int valueSize = input.bytes, hfaPartSize = input.partSize;
+			int valuePartSize = hfaPartSize ? hfaPartSize : valueSize > 8 ? 8 : valueSize;
+			int valueParts = hfaPartSize ? valueSize / hfaPartSize : valueSize > 8 ? 2 : 1;
+			arg.valueParts = valueParts;
+			arg.valueSize = valuePartSize;
+			arg.valueFree = valueParts == 1;
+			if( arg.valueFloat )
 			{
-				int valuePartSize = hfaPartSize ? hfaPartSize : valueSize > 8 ? 8 : valueSize;
-				int valueParts = hfaPartSize ? valueSize / hfaPartSize : valueSize > 8 ? 2 : 1;
-				arg.valueParts = valueParts;
-				arg.valueSize = valuePartSize;
-				arg.valueFree = valueParts == 1;
+				arg.kind = arg.valueSize == 4 ? ARG_F32 : ARG_F64;
+				arg.type = arg.valueSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64;
+			}
+			else
+			{
+				arg.kind = arg.valueSize <= 4 ? ARG_I32 : ARG_I64;
+				arg.type = arg.valueSize == 1 ? TypeId::kUInt8 : arg.valueSize == 2 ? TypeId::kUInt16 :
+				           arg.valueSize <= 4 ? TypeId::kUInt32 : TypeId::kUInt64;
+			}
+			args.push_back(arg);
+			for( int part = 1; part < valueParts; part++ )
+			{
+				arg.valueParts = 0;
+				arg.valueOffset = part * valuePartSize;
+				arg.valueSize = hfaPartSize ? valuePartSize : valueSize - arg.valueOffset;
+				arg.valueFree = part + 1 == valueParts;
 				if( arg.valueFloat )
 				{
-					arg.kind = arg.valueSize == 4 ? ARG_F32 : ARG_F64;
-					arg.type = arg.valueSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64;
+					// A full eightbyte stack slot is needed for the last float of a
+					// 12-byte System V aggregate. Its upper bits are zeroed when it is
+					// loaded. AArch64 HFAs instead keep their member type here.
+					arg.kind = hfaPartSize == 4 ? ARG_F32 : ARG_F64;
+					arg.type = hfaPartSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64;
 				}
 				else
 				{
@@ -2309,65 +2189,27 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 					           arg.valueSize <= 4 ? TypeId::kUInt32 : TypeId::kUInt64;
 				}
 				args.push_back(arg);
-				for( int part = 1; part < valueParts; part++ )
-				{
-					arg.valueParts = 0;
-					arg.valueOffset = part * valuePartSize;
-					arg.valueSize = hfaPartSize ? valuePartSize : valueSize - arg.valueOffset;
-					arg.valueFree = part + 1 == valueParts;
-					if( arg.valueFloat )
-					{
-						// A full eightbyte stack slot is needed for the last float of a
-						// 12-byte System V aggregate. Its upper bits are zeroed when it is
-						// loaded. AArch64 HFAs instead keep their member type here.
-						arg.kind = hfaPartSize == 4 ? ARG_F32 : ARG_F64;
-						arg.type = hfaPartSize == 4 ? TypeId::kFloat32 : TypeId::kFloat64;
-					}
-					else
-					{
-						arg.kind = arg.valueSize <= 4 ? ARG_I32 : ARG_I64;
-						arg.type = arg.valueSize == 1 ? TypeId::kUInt8 : arg.valueSize == 2 ? TypeId::kUInt16 :
-						           arg.valueSize <= 4 ? TypeId::kUInt32 : TypeId::kUInt64;
-					}
-					args.push_back(arg);
-				}
-				stackPos += AS_PTR_SIZE;
-				continue;
 			}
-			else
-			{
-				arg.kind = ARG_PTR;
-				arg.type = TypeId::kUIntPtr;
-			}
-			stackPos += AS_PTR_SIZE;
+			continue;
 		}
-		else if( pt.IsFloatType() )                { arg.kind = ARG_F32; arg.type = TypeId::kFloat32; stackPos += 1; }
-		else if( pt.IsDoubleType() )               { arg.kind = ARG_F64; arg.type = TypeId::kFloat64; stackPos += 2; }
-		else if( pt.GetSizeOnStackDWords() == 2 )  { arg.kind = ARG_I64; arg.type = TypeId::kInt64;   stackPos += 2; }
-		else                                       { arg.kind = ARG_I32; arg.type = TypeId::kInt32;   stackPos += 1; }
-		if( arg.autoHandle )
+		else switch( input.kind )
 		{
-			if( arg.kind != ARG_PTR || !GetDirectBehaviour(sysFunc->cleanArgs[cleanIdx++].ot->beh.release, arg.release) )
-				return false;
+		case SJITSystemCall::VALUE_PTR: arg.kind = ARG_PTR; arg.type = TypeId::kUIntPtr; break;
+		case SJITSystemCall::VALUE_F32: arg.kind = ARG_F32; arg.type = TypeId::kFloat32; break;
+		case SJITSystemCall::VALUE_F64: arg.kind = ARG_F64; arg.type = TypeId::kFloat64; break;
+		case SJITSystemCall::VALUE_I64: arg.kind = ARG_I64; arg.type = TypeId::kInt64; break;
+		case SJITSystemCall::VALUE_I32: arg.kind = ARG_I32; arg.type = TypeId::kInt32; break;
+		default: return false;
 		}
+		if( arg.autoHandle && !GetDirectBehaviour(input.release, arg.release) )
+			return false;
 		args.push_back(arg);
 	}
-	if( !cleanupValues )
-		asASSERT(cleanIdx == asUINT(cleanupCount));
-	if( stackPos - firstArg != sysFunc->paramSize )
-		return false;
 	if( args.size() + (hasThis ? 1 : 0) + ((objFirst || objLast) ? 1 : 0) + (retInMemory ? 1 : 0) > Globals::kMaxFuncArgs )
 		return false;
 
-	// The hidden return pointer comes first, except after the object pointer of class methods with MSVC
-	bool retFirst = retInMemory && !retInX8, retAfterThis = false;
-#ifdef JIT_HIDDEN_RETURN_POINTER_AFTER_THIS
-	if( retInMemory && hasThis )
-	{
-		retFirst = false;
-		retAfterThis = true;
-	}
-#endif
+	bool retAfterThis = retInMemory && plan.retAfterThis;
+	bool retFirst = retInMemory && !retInX8 && !retAfterThis;
 	// Keep multi-slot aggregates wholly in registers or wholly on the stack. AsmJit
 	// sees their slots as separate primitive arguments and may otherwise split them
 	// at the end of an argument register bank.
@@ -2478,7 +2320,7 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 #else
 	UNUSED_VAR(env);
 #endif
-	int popSize = stackPos;
+	int popSize = plan.popSize;
 
 	FuncSignature sig(conv);
 	sig.set_ret(retType);
@@ -2946,7 +2788,7 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 	}
 
 	m_uc.store_zero_reg(callingFunc);
-	if( sysFunc->returnAutoHandle )
+	if( plan.returnAutoHandle )
 	{
 		// Preserve the return before another native call can reuse its ABI register.
 		m_uc.store(RegsField(offsetof(asSVMRegisters, objectRegister)), retGp);
@@ -3003,7 +2845,7 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 			break;
 		}
 	}
-	else if( retKind == RET_HANDLE && !sysFunc->returnAutoHandle )
+	else if( retKind == RET_HANDLE && !plan.returnAutoHandle )
 	{
 		m_uc.store(RegsField(offsetof(asSVMRegisters, objectRegister)), retGp);
 		m_uc.store(RegsField(offsetof(asSVMRegisters, objectType)), PtrConst(asPWORD(rt.GetTypeInfo())));

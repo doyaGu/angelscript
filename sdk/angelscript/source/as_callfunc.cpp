@@ -822,13 +822,13 @@ int CallSystemFunction(int id, asCContext *context)
 			if (sysFunc->returnAutoHandle && context->m_regs.objectRegister)
 			{
 				asASSERT(!(descr->returnType.GetTypeInfo()->flags & asOBJ_NOCOUNT));
-				engine->CallObjectMethod(context->m_regs.objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.addref);
+				engine->AddRefScriptObject(context->m_regs.objectRegister, descr->returnType.GetTypeInfo());
 			}
 
 			// Clean-up the returned object if there is an exception
 			if( context->m_status == asEXECUTION_EXCEPTION && context->m_regs.objectRegister )
 			{
-				engine->CallObjectMethod(context->m_regs.objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.release);
+				engine->ReleaseScriptObject(context->m_regs.objectRegister, descr->returnType.GetTypeInfo());
 				context->m_regs.objectRegister = 0;
 			}
 		}

@@ -322,12 +322,12 @@ public:
 	asQWORD GetReturnQWord() const  { return *m_returnValue; }
 	float   GetReturnFloat() const  { return *reinterpret_cast<float*>(m_returnValue); }
 	double  GetReturnDouble() const { return *reinterpret_cast<double*>(m_returnValue); }
-	void   *GetReturnAddress() const { return m_returnReference ? ReturnReference() : *m_returnObject; }
-	void   *GetReturnObject() const  { return m_returnReference ? *reinterpret_cast<void**>(asPWORD(*m_returnValue)) : *m_returnObject; }
+	void   *GetReturnAddress() const { return m_returnReference ? ReturnReference() : ReturnObject(); }
+	void   *GetReturnObject() const  { return m_returnReference ? *reinterpret_cast<void**>(asPWORD(*m_returnValue)) : ReturnObject(); }
 	void   *GetAddressOfReturnValue() const
 	{
 		if( m_returnObjectValue )
-			return *m_returnObject;
+			return ReturnObject();
 		if( m_returnObjectHandle )
 			return m_returnObject;
 		return m_returnValue;
@@ -346,6 +346,9 @@ protected:
 
 	void *Argument(asUINT arg) const { return m_arguments + m_argOffsets[arg]; }
 	void *ReturnReference() const { return *reinterpret_cast<void* const*>(m_returnValue); }
+	// The context may have been prepared or resumed through its own interface,
+	// which can move a return value on the stack since this call last prepared it.
+	void *ReturnObject() const { return m_returnOnStack ? m_ctx->GetReturnObject() : *m_returnObject; }
 
 	CJITCompiler      *m_compiler;
 	asIScriptContext  *m_ctx;
@@ -353,7 +356,7 @@ protected:
 	void              *m_threadData; // asCThreadLocalData of the thread that bound the call
 	asDWORD           *m_arguments;  // stack frame of the successful Prepare
 	asQWORD           *m_returnValue; // value register of the bound context
-	void             **m_returnObject; // object register or hidden return pointer in the stack frame
+	void             **m_returnObject; // object register of the bound context
 	std::vector<asUINT> m_argOffsets; // dword offsets of the parameters in the stack frame
 	std::vector<SObjectArgument> m_objectArgs; // ownership action cached for each parameter
 	asUINT             m_limitWords; // words of call states that the native calls may push

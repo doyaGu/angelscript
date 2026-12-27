@@ -204,7 +204,7 @@ asCContext::asCContext(asCScriptEngine *engine, bool holdRef)
 	m_initialFunction           = 0;
 	m_lineCallback              = false;
 	m_exceptionCallback         = false;
-	m_regs.doProcessSuspend     = false;
+	asAtomicStore(m_regs.doProcessSuspend, false);
 	m_doSuspend                 = false;
 	m_exceptionWillBeCaught     = false;
 	m_regs.ctx                  = this;
@@ -718,6 +718,24 @@ int asCContext::Prepare(asIScriptFunction *func)
 	// Make sure the engine is prepared. It may be that additional interface has been registered after the context was created
 	m_engine->PrepareEngine();
 
+	return PrepareFunction(func);
+}
+
+// internal: native host entries can skip validation and cleanup of an unfinished
+// stack only when the context finished and the engine configuration is unchanged.
+int asCContext::PrepareForReuse(asIScriptFunction *func)
+{
+	if( func == 0 || m_status != asEXECUTION_FINISHED || func->GetEngine() != m_engine || !m_engine->isPrepared )
+		return Prepare(func);
+	if( m_returnValueSize || m_regs.objectRegister )
+		CleanReturnObject();
+	return PrepareFunction(func);
+}
+
+// internal: return cleanup and engine preparation have already been performed.
+// All entries use this transition, including the bound-call fast path.
+int asCContext::PrepareFunction(asIScriptFunction *func)
+{
 	// Check if there has been a previous function prepared
 	if (m_initialFunction)
 	{
@@ -780,8 +798,11 @@ int asCContext::Prepare(asIScriptFunction *func)
 			stackSize += m_currentFunction->scriptData->stackNeeded;
 
 		// Make sure there is enough space on the stack for the arguments and return value
-		if( !ReserveStackSpace(stackSize) )
-			return asOUT_OF_MEMORY;
+#ifndef WIP_16BYTE_ALIGN
+		if( m_stackBlocks.GetLength() == 0 || m_regs.stackPointer - (stackSize + RESERVE_STACK) < m_stackBlocks[m_stackIndex] )
+#endif
+			if( !ReserveStackSpace(stackSize) )
+				return asOUT_OF_MEMORY;
 
 		// Set up the call stack too
 		if (m_callStack.GetCapacity() < m_engine->ep.initCallStackSize)
@@ -795,7 +816,7 @@ int asCContext::Prepare(asIScriptFunction *func)
 	{
 		m_doAbort                 = false;
 		m_doSuspend               = false;
-		m_regs.doProcessSuspend   = m_lineCallback;
+		asAtomicStore(m_regs.doProcessSuspend, m_lineCallback);
 		m_externalSuspendRequest  = false;
 	}
 	m_status = asEXECUTION_PREPARED;
@@ -826,7 +847,8 @@ int asCContext::Prepare(asIScriptFunction *func)
 // internal
 void asCContext::ClearException()
 {
-	m_exceptionString = "";
+	if( m_exceptionString.GetLength() )
+		m_exceptionString = "";
 	m_exceptionFunction = 0;
 	m_exceptionLine = -1;
 	m_exceptionColumn = -1;
@@ -1496,7 +1518,7 @@ int asCContext::Abort()
 		m_status = asEXECUTION_ABORTED;
 
 	m_doSuspend = true;
-	m_regs.doProcessSuspend = true;
+	asAtomicStore(m_regs.doProcessSuspend, true);
 	m_externalSuspendRequest = true;
 	m_doAbort = true;
 
@@ -1514,7 +1536,7 @@ int asCContext::Suspend()
 
 	m_doSuspend = true;
 	m_externalSuspendRequest = true;
-	m_regs.doProcessSuspend = true;
+	asAtomicStore(m_regs.doProcessSuspend, true);
 
 	return 0;
 }
@@ -1547,25 +1569,36 @@ int asCContext::Execute()
 	if( m_engine->ep.autoGarbageCollect )
 		m_engine->gc.GetStatistics(&gcPreObjects, 0, 0, 0, 0);
 
-	while (m_status == asEXECUTION_ACTIVE)
+	ExecuteLoop();
+	return FinishExecution(tld, gcPreObjects);
+}
+
+// internal: native code can arrive here with a pending catchable exception.
+void asCContext::ExecuteLoop()
+{
+	for(;;)
 	{
-		ExecuteNext();
-
-		// If an exception was raised that will be caught, then unwind the stack
-		// and move the program pointer to the catch block before proceeding
-		if (m_status == asEXECUTION_EXCEPTION && m_exceptionWillBeCaught)
+		if( m_status == asEXECUTION_EXCEPTION && m_exceptionWillBeCaught )
 			CleanStack(true);
+		if( m_status != asEXECUTION_ACTIVE )
+			break;
+		ExecuteNext();
 	}
+}
 
+// internal: callbacks, GC, active-context tracking and final status have identical
+// semantics whether execution started in the interpreter or in native code.
+int asCContext::FinishExecution(asCThreadLocalData *tld, asUINT gcPreObjects)
+{
 	if( m_lineCallback )
 	{
 		// Call the line callback one last time before leaving
 		// so anyone listening can catch the state change
 		CallLineCallback();
-		m_regs.doProcessSuspend = true;
+		asAtomicStore(m_regs.doProcessSuspend, true);
 	}
 	else
-		m_regs.doProcessSuspend = false;
+		asAtomicStore(m_regs.doProcessSuspend, false);
 
 	m_doSuspend = false;
 
@@ -2159,7 +2192,7 @@ void asCContext::PrepareScriptFunction()
 
 	// Call the line callback for each script function, to guarantee that infinitely recursive scripts can
 	// be interrupted, even if the scripts have been compiled with asEP_BUILD_WITHOUT_LINE_CUES
-	if( m_regs.doProcessSuspend )
+	if( asAtomicLoad(m_regs.doProcessSuspend) )
 	{
 		if( m_lineCallback )
 			CallLineCallback();
@@ -2857,7 +2890,7 @@ static const void *const dispatch_table[256] = {
 				SetInternalException(TXT_NULL_POINTER_ACCESS);
 				return;
 			}
-			memcpy(d, s, asBC_WORDARG0(l_bc)*4);
+			memcpy(d, s, m_engine->GetCopySize(l_bc));
 
 			// replace the pointer on the stack with the lvalue
 			*(asPWORD**)l_sp = (asPWORD*)d;
@@ -3021,7 +3054,7 @@ static const void *const dispatch_table[256] = {
 			// Update the program position after the call so that line number is correct
 			l_bc += 2;
 
-			if( m_regs.doProcessSuspend )
+			if( asAtomicLoad(m_regs.doProcessSuspend) )
 			{
 				// Should the execution be suspended?
 				if( m_doSuspend )
@@ -3108,7 +3141,7 @@ static const void *const dispatch_table[256] = {
 		NEXT_INSTRUCTION();
 
 	INSTRUCTION(asBC_SUSPEND):
-		if( m_regs.doProcessSuspend )
+		if( asAtomicLoad(m_regs.doProcessSuspend) )
 		{
 			if( m_lineCallback )
 			{
@@ -3204,7 +3237,7 @@ static const void *const dispatch_table[256] = {
 
 				l_bc += 2+AS_PTR_SIZE;
 
-				if( m_regs.doProcessSuspend )
+				if( asAtomicLoad(m_regs.doProcessSuspend) )
 				{
 					// Should the execution be suspended?
 					if( m_doSuspend )
@@ -4925,7 +4958,7 @@ static const void *const dispatch_table[256] = {
 			// Update the program position after the call so that line number is correct
 			l_bc += 2;
 
-			if( m_regs.doProcessSuspend )
+			if( asAtomicLoad(m_regs.doProcessSuspend) )
 			{
 				// Should the execution be suspended?
 				if( m_doSuspend )
@@ -5066,7 +5099,7 @@ void asCContext::SetInternalException(const char *descr, bool allowCatch)
 	}
 
 	m_status                = asEXECUTION_EXCEPTION;
-	m_regs.doProcessSuspend = true;
+	asAtomicStore(m_regs.doProcessSuspend, true);
 
 	m_exceptionString       = descr;
 	m_exceptionFunction     = m_currentFunction->id;
@@ -5777,7 +5810,7 @@ int asCContext::SetLineCallback(const asSFuncPtr &callback, void *obj, int callC
 	bool isObj = false;
 	if( (unsigned)callConv == asCALL_GENERIC || (unsigned)callConv == asCALL_THISCALL_OBJFIRST || (unsigned)callConv == asCALL_THISCALL_OBJLAST )
 	{
-		m_regs.doProcessSuspend = m_doSuspend;
+		asAtomicStore(m_regs.doProcessSuspend, m_doSuspend);
 		return asNOT_SUPPORTED;
 	}
 	if( (unsigned)callConv >= asCALL_THISCALL )
@@ -5785,7 +5818,7 @@ int asCContext::SetLineCallback(const asSFuncPtr &callback, void *obj, int callC
 		isObj = true;
 		if( obj == 0 )
 		{
-			m_regs.doProcessSuspend = m_doSuspend;
+			asAtomicStore(m_regs.doProcessSuspend, m_doSuspend);
 			return asINVALID_ARG;
 		}
 	}
@@ -5797,7 +5830,7 @@ int asCContext::SetLineCallback(const asSFuncPtr &callback, void *obj, int callC
 
 	// The BC_SUSPEND instruction should be processed if either line
 	// callback is set or if the application has requested a suspension
-	m_regs.doProcessSuspend = m_doSuspend || m_lineCallback;
+	asAtomicStore(m_regs.doProcessSuspend, m_doSuspend || m_lineCallback);
 
 	return r;
 }
@@ -5864,7 +5897,7 @@ void asCContext::HandleAppException()
 void asCContext::ClearLineCallback()
 {
 	m_lineCallback = false;
-	m_regs.doProcessSuspend = m_doSuspend;
+	asAtomicStore(m_regs.doProcessSuspend, m_doSuspend);
 }
 
 // interface
@@ -5962,7 +5995,7 @@ int asCContext::CallGeneric(asCScriptFunction *descr)
 	if (sysFunc->returnAutoHandle && m_engine->ep.genericCallMode == 1 && m_regs.objectRegister)
 	{
 		asASSERT(!(descr->returnType.GetTypeInfo()->flags & asOBJ_NOCOUNT));
-		m_engine->CallObjectMethod(m_regs.objectRegister, CastToObjectType(descr->returnType.GetTypeInfo())->beh.addref);
+		m_engine->AddRefScriptObject(m_regs.objectRegister, descr->returnType.GetTypeInfo());
 	}
 
 	// Clean up arguments

@@ -48,9 +48,6 @@ BEGIN_AS_NAMESPACE
 #endif
 #if defined(AS_X64_MSVC) || defined(AS_X64_MINGW) || defined(AS_X64_GCC) || (defined(AS_X86) && defined(_MSC_VER))
 #define JIT_AOT_RETURN_IN_MEMORY
-#if defined(_MSC_VER)
-#define JIT_AOT_RETURN_AFTER_THIS
-#endif
 #endif
 
 static std::string FormatV(const char *format, va_list args)
@@ -167,256 +164,23 @@ static bool IsInlineValueArg(int kind)
 	       (kind >= SJITSystemCall::VALUE_OBJI2 && kind <= SJITSystemCall::VALUE_OBJF64X4);
 }
 
-static int InlineValueArgKind(int size, bool floating, int hfaPartSize)
-{
-#ifdef AS_X86
-	if( size >= 1 && size <= 16 )
-		return SJITSystemCall::VALUE_OBJX1 + (size - 1) / 4;
-#elif defined(AS_ARM64)
-	if( hfaPartSize )
-	{
-		int parts = size / hfaPartSize;
-		if( parts == 1 )
-			return hfaPartSize == 4 ? SJITSystemCall::VALUE_OBJF4 : SJITSystemCall::VALUE_OBJF8;
-		return (hfaPartSize == 4 ? SJITSystemCall::VALUE_OBJF32X2 : SJITSystemCall::VALUE_OBJF64X2) + parts - 2;
-	}
-	if( !floating && size >= 1 && size <= 16 )
-		return SJITSystemCall::VALUE_OBJX1 + (size - 1) / 4;
-#endif
-	if( floating )
-		return size > 8 ? SJITSystemCall::VALUE_OBJF2 :
-		       size == 4 ? SJITSystemCall::VALUE_OBJF4 : SJITSystemCall::VALUE_OBJF8;
-	if( size > 8 )
-		return SJITSystemCall::VALUE_OBJI2;
-	switch( size )
-	{
-	case 1: return SJITSystemCall::VALUE_OBJ1;
-	case 2: return SJITSystemCall::VALUE_OBJ2;
-	case 4: return SJITSystemCall::VALUE_OBJ4;
-	case 8: return SJITSystemCall::VALUE_OBJ8;
-	default: return SJITSystemCall::VALUE_VOID;
-	}
-}
-
-// With the same restrictions as CJITCodeGen::EmitDirectSystemCall, and those of the
-// ABI, see JIT_AOT_ABI. The arguments are passed as the types of their size, like
-// the engine does, and so are the values returned
+// Backend capability checks only; registration semantics belong to jit_call.
 bool CJITCppGen::GetSystemCall(asCScriptEngine *engine, int funcId, SJITSystemCall &call)
 {
 #ifndef JIT_AOT_ABI
-	UNUSED_VAR(engine);
-	UNUSED_VAR(funcId);
-	UNUSED_VAR(call);
+	UNUSED_VAR(engine); UNUSED_VAR(funcId); UNUSED_VAR(call);
 	return false;
 #else
-	if( funcId < 0 || asUINT(funcId) >= engine->scriptFunctions.GetLength() )
-		return false;
-	asCScriptFunction *descr = engine->scriptFunctions[funcId];
-	if( descr == 0 || descr->funcType != asFUNC_SYSTEM || descr->sysFuncIntf == 0 )
-		return false;
-	asSSystemFunctionInterface *sysFunc = descr->sysFuncIntf;
-
-	call.obj = SJITSystemCall::OBJ_NONE;
-	call.thisFromStack = false;
-	call.auxiliaryThis = false;
-	call.virtualThis = false;
-	call.adjustThis = false;
-	call.stdCall = false;
-	switch( sysFunc->callConv )
-	{
-	case ICC_CDECL:
-		break;
-	case ICC_STDCALL:
-		call.stdCall = true;
-		break;
-#ifdef JIT_AOT_THISCALL
-	case ICC_THISCALL:
-		if( sysFunc->auxiliary )
-			call.auxiliaryThis = true;
-		else
-			call.thisFromStack = true;
-		break;
-#ifdef GNU_STYLE_VIRTUAL_METHOD
-	case ICC_VIRTUAL_THISCALL:
-		call.thisFromStack = true;
-		call.virtualThis = true;
-		break;
+	if( !JIT_DescribeSystemCall(engine, funcId, call) ) return false;
+#ifndef JIT_AOT_THISCALL
+	if( call.nativeThis ) return false;
 #endif
-	case ICC_THISCALL_OBJFIRST:
-		if( !sysFunc->auxiliary )
-			return false;
-		call.auxiliaryThis = true;
-		call.obj = SJITSystemCall::OBJ_FIRST;
-		break;
-	case ICC_THISCALL_OBJLAST:
-		if( !sysFunc->auxiliary )
-			return false;
-		call.auxiliaryThis = true;
-		call.obj = SJITSystemCall::OBJ_LAST;
-		break;
-#ifdef GNU_STYLE_VIRTUAL_METHOD
-	case ICC_VIRTUAL_THISCALL_OBJFIRST:
-		if( !sysFunc->auxiliary )
-			return false;
-		call.auxiliaryThis = true;
-		call.virtualThis = true;
-		call.obj = SJITSystemCall::OBJ_FIRST;
-		break;
-	case ICC_VIRTUAL_THISCALL_OBJLAST:
-		if( !sysFunc->auxiliary )
-			return false;
-		call.auxiliaryThis = true;
-		call.virtualThis = true;
-		call.obj = SJITSystemCall::OBJ_LAST;
-		break;
+#ifndef JIT_AOT_RETURN_IN_MEMORY
+	if( call.retInMemory ) return false;
 #endif
-#endif
-	case ICC_CDECL_OBJFIRST:
-		call.obj = SJITSystemCall::OBJ_FIRST;
-		break;
-	case ICC_CDECL_OBJLAST:
-		call.obj = SJITSystemCall::OBJ_LAST;
-		break;
-	default:
-		return false;
-	}
-
-	call.adjustThis = sysFunc->compositeOffset || sysFunc->isCompositeIndirect || sysFunc->baseOffset;
-	if( call.adjustThis && !call.thisFromStack )
-		return false;
-	if( sysFunc->auxiliary && !call.auxiliaryThis )
-		return false;
-	int cleanupCount = JIT_GetSystemCallCleanupCount(descr, true);
-	if( cleanupCount < 0 )
-		return false;
-	call.cleanArgs = cleanupCount != 0;
-
-	// The value returned. A value type returned by value is stored where the caller
-	// pushed the location, by the function itself through the hidden pointer or from
-	// the registers it is returned in
-	const asCDataType &rt = descr->returnType;
-	call.retOnStack  = descr->DoesReturnOnStack();
-	call.retInMemory = call.retOnStack && sysFunc->hostReturnInMemory;
-	call.retAfterThis = false;
-	call.returnAutoHandle = sysFunc->returnAutoHandle;
-	call.retParts    = 0;
-	call.retBytes    = 0;
-	int retSize;
-#if defined(AS_X64_GCC) || defined(AS_ARM64)
-	const int objSize = call.retOnStack ? rt.GetSizeInMemoryBytes() : 0;
-#endif
-#ifdef AS_ARM64
-	// The aggregates of up to four floats or doubles in a floating point register
-	// each, like CJITCodeGen::EmitDirectSystemCall calls them
-	const asQWORD retFlags = call.retOnStack ? rt.GetTypeInfo()->flags : 0;
-	if( (retFlags & asOBJ_APP_CLASS_ALLFLOATS) && !(retFlags & COMPLEX_MASK) &&
-		objSize <= 4 * ((retFlags & asOBJ_APP_CLASS_ALIGN8) ? 8 : 4) )
-	{
-		int partSize = (retFlags & asOBJ_APP_CLASS_ALIGN8) ? 8 : 4;
-		if( objSize % partSize )
-			return false;
-		call.retInMemory = false;
-		call.ret = partSize == 4 ? SJITSystemCall::VALUE_F32 : SJITSystemCall::VALUE_F64;
-		call.retParts = objSize / partSize;
-		call.retBytes = objSize;
-		retSize = sysFunc->hostReturnSize;
-	}
-	else
-#endif
-#if defined(AS_X64_GCC) || defined(AS_ARM64)
-	// The other objects of 9 to 16 bytes that aren't returned in memory, in two
-	// registers for integers, or two for floats if the engine says they hold floats
-	if( call.retOnStack && !call.retInMemory && (sysFunc->hostReturnSize == 3 || sysFunc->hostReturnSize == 4) )
-	{
-		call.ret = sysFunc->hostReturnFloat ? SJITSystemCall::VALUE_F64 : SJITSystemCall::VALUE_I64;
-		call.retParts = 2;
-		call.retBytes = objSize;
-		retSize = sysFunc->hostReturnSize;
-	}
-	else
-#endif
-	if( call.retInMemory )
-	{
-#ifdef JIT_AOT_RETURN_IN_MEMORY
-#ifdef JIT_AOT_RETURN_AFTER_THIS
-		call.retAfterThis = call.thisFromStack || call.auxiliaryThis;
-#endif
-		call.ret = SJITSystemCall::VALUE_VOID;
-		retSize = AS_PTR_SIZE;
-#else
-		return false;
-#endif
-	}
-	else if( call.retOnStack )
-	{
-		if( sysFunc->hostReturnSize == 1 )
-			call.ret = sysFunc->hostReturnFloat ? SJITSystemCall::VALUE_F32 : SJITSystemCall::VALUE_I32;
-		else if( sysFunc->hostReturnSize == 2 )
-			call.ret = sysFunc->hostReturnFloat ? SJITSystemCall::VALUE_F64 : SJITSystemCall::VALUE_I64;
-		else
-			return false;
-		retSize = sysFunc->hostReturnSize;
-	}
-	else if( rt.GetTokenType() == ttVoid && !rt.IsReference() ) { call.ret = SJITSystemCall::VALUE_VOID;   retSize = 0; }
-	else if( rt.IsReference() )                                 { call.ret = SJITSystemCall::VALUE_PTR;    retSize = AS_PTR_SIZE; }
-	else if( rt.IsObjectHandle() )                              { call.ret = SJITSystemCall::VALUE_HANDLE; retSize = AS_PTR_SIZE; }
-	else if( rt.IsObject() || rt.IsFuncdef() )                  return false;
-	else if( rt.IsFloatType() )                                 { call.ret = SJITSystemCall::VALUE_F32;    retSize = 1; }
-	else if( rt.IsDoubleType() )                                { call.ret = SJITSystemCall::VALUE_F64;    retSize = 2; }
-	else if( rt.GetSizeOnStackDWords() == 2 )                   { call.ret = SJITSystemCall::VALUE_I64;    retSize = 2; }
-	else                                                        { call.ret = SJITSystemCall::VALUE_I32;    retSize = 1; }
-	if( call.returnAutoHandle && call.ret != SJITSystemCall::VALUE_HANDLE )
-		return false;
-	bool retFloat = call.ret == SJITSystemCall::VALUE_F32 || call.ret == SJITSystemCall::VALUE_F64;
-	if( sysFunc->hostReturnSize != retSize || (!call.retParts && sysFunc->hostReturnFloat != retFloat) )
-		return false;
-
-	// The arguments, as laid out on the stack
-	call.args.clear();
-	call.argBytes.clear();
-	int size = 0, intArgs = 0;
-	for( asUINT n = 0; n < descr->parameterTypes.GetLength(); n++ )
-	{
-		const asCDataType &pt = descr->parameterTypes[n];
-		if( pt.GetTokenType() == ttQuestion )
-		{
-			// The native signature has an address and a type id for each ?&.
-			call.args.push_back(SJITSystemCall::VALUE_PTR);
-			call.argBytes.push_back(0);
-			call.args.push_back(SJITSystemCall::VALUE_I32);
-			call.argBytes.push_back(0);
-			size += AS_PTR_SIZE + 1;
-			intArgs += 2;
-		}
-		else if( pt.IsReference() || pt.IsObjectHandle() || pt.IsFuncdef() ) { call.args.push_back(SJITSystemCall::VALUE_PTR); call.argBytes.push_back(0); size += AS_PTR_SIZE; intArgs++; }
-		else if( pt.IsObject() )
-		{
-			bool valueFloat;
-			int hfaPartSize;
-			int valueSize = JIT_GetInlineValueArgSize(descr, n, &valueFloat, &hfaPartSize);
-			call.args.push_back(valueSize > 0 ? InlineValueArgKind(valueSize, valueFloat, hfaPartSize) : SJITSystemCall::VALUE_PTR);
-			call.argBytes.push_back(valueSize > 0 ? valueSize : 0);
-			size += AS_PTR_SIZE;
-			if( !valueFloat )
-				intArgs += valueSize > 8 ? 2 : 1;
-		}
-		else if( pt.IsFloatType() )               { call.args.push_back(SJITSystemCall::VALUE_F32); call.argBytes.push_back(0); size += 1; }
-		else if( pt.IsDoubleType() )              { call.args.push_back(SJITSystemCall::VALUE_F64); call.argBytes.push_back(0); size += 2; }
-		else if( pt.GetSizeOnStackDWords() == 2 ) { call.args.push_back(SJITSystemCall::VALUE_I64); call.argBytes.push_back(0); size += 2; intArgs++; }
-		else                                      { call.args.push_back(SJITSystemCall::VALUE_I32); call.argBytes.push_back(0); size += 1; intArgs++; }
-	}
-	if( size != sysFunc->paramSize )
-		return false;
 #ifdef JIT_AOT_REGISTER_ARGS
-	intArgs += (call.obj != SJITSystemCall::OBJ_NONE ? 1 : 0) +
-		(call.thisFromStack || call.auxiliaryThis ? 1 : 0) + (call.retInMemory ? 1 : 0);
-	if( intArgs > JIT_AOT_REGISTER_ARGS )
-		return false;
-#else
-	UNUSED_VAR(intArgs);
+	if( call.integerArgs > JIT_AOT_REGISTER_ARGS ) return false;
 #endif
-	call.popSize = size + (call.obj != SJITSystemCall::OBJ_NONE || call.thisFromStack ? AS_PTR_SIZE : 0) +
-		(call.retOnStack ? AS_PTR_SIZE : 0);
 	return true;
 #endif
 }
@@ -437,7 +201,7 @@ bool CJITCppGen::GetSystemCall(const SJITInstr &instr, SJITSystemCall &call) con
 		return false;
 	return instr.op != asBC_Thiscall1 || ((call.obj != SJITSystemCall::OBJ_NONE || call.thisFromStack) &&
 		!call.retOnStack && call.ret == SJITSystemCall::VALUE_PTR &&
-		call.args.size() == 1 && call.args[0] == SJITSystemCall::VALUE_I32);
+		call.args.size() == 1 && call.args[0].kind == SJITSystemCall::VALUE_I32);
 }
 
 void CJITCppGen::Emit(const char *format, ...)
@@ -628,7 +392,7 @@ void CJITCppGen::EmitEntry(bool calls)
 	if( m_direct )
 	{
 		Emit("bc = self->scriptData->byteCode.AddressOf();");
-		Emit("if( fp - (%u + RESERVE_STACK) < ctx->m_stackBlocks[ctx->m_stackIndex] || regs->doProcessSuspend )", func->scriptData->stackNeeded);
+		Emit("if( fp - (%u + RESERVE_STACK) < ctx->m_stackBlocks[ctx->m_stackIndex] || AOT_SUSPENDING() )", func->scriptData->stackNeeded);
 		Emit("{");
 		EmitOwnBorrowed("\t");
 		Emit("\tctx->m_currentFunction = self;");
@@ -678,7 +442,7 @@ void CJITCppGen::EmitEntry(bool calls)
 #else
 	Emit("fp = stackPointer;");
 #endif
-	Emit("if( fp - (%u + RESERVE_STACK) < ctx->m_stackBlocks[ctx->m_stackIndex] || regs->doProcessSuspend )", func->scriptData->stackNeeded);
+	Emit("if( fp - (%u + RESERVE_STACK) < ctx->m_stackBlocks[ctx->m_stackIndex] || AOT_SUSPENDING() )", func->scriptData->stackNeeded);
 	Emit("{");
 	Emit("\tregs->stackPointer = fp;");
 	Emit("\tregs->programPointer = bc;");
@@ -1118,11 +882,9 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 {
 	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>" };
 	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "" };
-	static const int sizes[] = { 0, 1, 2, 1, 2, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE };
 	asUINT pos = m_pos;
 	bool obj = call.obj != SJITSystemCall::OBJ_NONE || call.thisFromStack;
 	int retOff = obj ? AS_PTR_SIZE : 0;
-	int off = retOff + (call.retOnStack ? AS_PTR_SIZE : 0);
 
 	std::vector<std::string> params, args;
 	std::vector<int> valueOff(call.args.size(), -1);
@@ -1133,7 +895,8 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 	if( call.obj == SJITSystemCall::OBJ_FIRST ) { params.push_back("void*"); args.push_back("o_"); }
 	for( asUINT n = 0; n < call.args.size(); n++ )
 	{
-		int kind = call.args[n];
+		int kind = call.args[n].kind;
+		int off = call.args[n].stackOffset;
 		params.push_back(types[kind]);
 		if( IsInlineValueArg(kind) )
 		{
@@ -1142,7 +905,6 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 		}
 		else
 			args.push_back(Format(kind == SJITSystemCall::VALUE_PTR ? "(void*)AOT_S(%s, %d)" : "AOT_S(%s, %d)", stack[kind], off));
-		off += sizes[kind];
 	}
 	if( call.obj == SJITSystemCall::OBJ_LAST )  { params.push_back("void*"); args.push_back("o_"); }
 	std::string paramList, argList;
@@ -1177,12 +939,12 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 	for( asUINT n = 0; n < call.args.size(); n++ )
 		if( valueOff[n] >= 0 )
 		{
-			int kind = call.args[n];
+			int kind = call.args[n].kind;
 			Emit("\tvoid *p_%u = (void*)AOT_S(pw, %d);", n, valueOff[n]);
 			if( kind >= SJITSystemCall::VALUE_OBJI2 )
 			{
 				Emit("\t%s v_%u = {};", types[kind], n);
-				Emit("\tmemcpy(&v_%u, p_%u, %d);", n, n, call.argBytes[n]);
+				Emit("\tmemcpy(&v_%u, p_%u, %d);", n, n, call.args[n].bytes);
 			}
 			else
 				Emit("\t%s v_%u = *(aot_%s*)p_%u;", types[kind], n, stack[kind], n);
@@ -1213,7 +975,7 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 		Emit("\t%s x_ = %s;", retType.c_str(), func.c_str());
 	Emit("\tctx->m_callingSystemFunction = 0;");
 	if( call.returnAutoHandle )
-		Emit("\tJIT_AddRefObject(regs, (asCObjectType*)d_->returnType.GetTypeInfo(), x_);");
+		Emit("\tJIT_AddRefObject(regs, d_->returnType.GetTypeInfo(), x_);");
 
 	// The value is stored like the VM does, but the value register only if it is read
 	bool vrLive = m_code.IsVRLiveAfter(idx);
@@ -1259,10 +1021,8 @@ void CJITCppGen::EmitConstructor(asUINT idx, const SJITSystemCall &call)
 {
 	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>" };
 	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "" };
-	static const int sizes[] = { 0, 1, 2, 1, 2, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE, AS_PTR_SIZE };
 	const asUINT pos = m_pos;
 	const int P = AS_PTR_SIZE;
-	int off = P;
 
 	std::vector<std::string> params, args;
 	std::vector<int> valueOff(call.args.size(), -1);
@@ -1271,7 +1031,8 @@ void CJITCppGen::EmitConstructor(asUINT idx, const SJITSystemCall &call)
 	if( call.obj == SJITSystemCall::OBJ_FIRST ) { params.push_back("void*"); args.push_back("m_"); }
 	for( asUINT n = 0; n < call.args.size(); n++ )
 	{
-		int kind = call.args[n];
+		int kind = call.args[n].kind;
+		int off = call.args[n].stackOffset;
 		params.push_back(types[kind]);
 		if( IsInlineValueArg(kind) )
 		{
@@ -1280,7 +1041,6 @@ void CJITCppGen::EmitConstructor(asUINT idx, const SJITSystemCall &call)
 		}
 		else
 			args.push_back(Format(kind == SJITSystemCall::VALUE_PTR ? "(void*)AOT_S(%s, %d)" : "AOT_S(%s, %d)", stack[kind], off));
-		off += sizes[kind];
 	}
 	if( call.obj == SJITSystemCall::OBJ_LAST ) { params.push_back("void*"); args.push_back("m_"); }
 	std::string paramList, argList;
@@ -1309,12 +1069,12 @@ void CJITCppGen::EmitConstructor(asUINT idx, const SJITSystemCall &call)
 	for( asUINT n = 0; n < call.args.size(); n++ )
 		if( valueOff[n] >= 0 )
 		{
-			int kind = call.args[n];
+			int kind = call.args[n].kind;
 			Emit("\t\t\tvoid *p_%u = (void*)AOT_S(pw, %d);", n, valueOff[n]);
 			if( kind >= SJITSystemCall::VALUE_OBJI2 )
 			{
 				Emit("\t\t\t%s v_%u = {};", types[kind], n);
-				Emit("\t\t\tmemcpy(&v_%u, p_%u, %d);", n, n, call.argBytes[n]);
+				Emit("\t\t\tmemcpy(&v_%u, p_%u, %d);", n, n, call.args[n].bytes);
 			}
 			else
 				Emit("\t\t\t%s v_%u = *(aot_%s*)p_%u;", types[kind], n, stack[kind], n);
@@ -1579,7 +1339,7 @@ bool CJITCppGen::EmitInstr(asUINT idx)
 		Emit("\tvoid *s_ = (void*)AOT_S(pw, %d);", P);
 		Emit("\tif( d_ == 0 || s_ == 0 )");
 		Emit("\t\t%s", Bail().c_str());
-		Emit("\tmemcpy(d_, s_, %u);", W0 * 4);
+		Emit("\tmemcpy(d_, s_, %u);", m_code.GetFunction()->engine->GetCopySize(b));
 		Emit("\tsp += %d;", P);
 		Emit("\tAOT_S(pw, 0) = (asPWORD)d_;");
 		Emit("}");
