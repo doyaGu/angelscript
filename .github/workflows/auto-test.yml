@@ -117,21 +117,37 @@ jobs:
         ./test_feature.exe
 
   MacOS_arm64_Clang:
+    name: macOS ARM64 / Debug, Release and JIT
     runs-on: macos-15
-    strategy:
-      matrix:
-        build_type: [Debug, Release]
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@v4
-    - name: build angelscript & test_feature
+    # Keep all three configurations on one scarce ARM64 hosted runner.
+    # Each configuration still gets a separate build and writable fixtures.
+    - name: build and test Debug, Release and JIT
+      shell: bash
+      env:
+        AS_TEST_JIT_UNBUFFERED: 1
       run: |
-        cd $GITHUB_WORKSPACE/sdk/tests/test_feature/projects/cmake
-        cmake .
-        cmake --build . --config ${{ matrix.build_type }}
-    - name: run test_feature
-      run: |
-        cd $GITHUB_WORKSPACE/sdk/tests/test_feature/bin
-        ./test_feature
+        for mode in Debug Release JIT; do
+          echo "::group::macOS ARM64 $mode"
+          build_type="$mode"
+          jit=OFF
+          if [[ "$mode" == JIT ]]; then
+            build_type=Release
+            jit=ON
+          fi
+          build_dir="$RUNNER_TEMP/angelscript-arm64-$mode"
+          work_dir="$build_dir/work/bin"
+          mkdir -p "$work_dir"
+          cp -R "$GITHUB_WORKSPACE/sdk/tests/test_feature/bin/scripts" "$work_dir/scripts"
+          cmake -S "$GITHUB_WORKSPACE/sdk/tests/test_feature/projects/cmake" -B "$build_dir" \
+            -DCMAKE_BUILD_TYPE="$build_type" -DAS_TEST_JIT="$jit" \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$build_dir/bin"
+          cmake --build "$build_dir" --parallel 3
+          (cd "$work_dir" && "$build_dir/bin/test_feature")
+          echo "::endgroup::"
+        done
 
   MacOS_x86-64_Clang:
     runs-on: macos-15-intel
@@ -224,20 +240,6 @@ jobs:
       run: |
         cd ${{github.workspace}}/sdk/tests/test_feature/bin
         ./test_feature.exe
-
-  MacOS_arm64_Clang_JIT:
-    runs-on: macos-15
-    steps:
-    - uses: actions/checkout@v4
-    - name: build angelscript, JIT & test_feature
-      run: |
-        cd $GITHUB_WORKSPACE/sdk/tests/test_feature/projects/cmake
-        cmake . -DCMAKE_BUILD_TYPE=Release -DAS_TEST_JIT=ON
-        cmake --build . --config Release
-    - name: run test_feature
-      run: |
-        cd $GITHUB_WORKSPACE/sdk/tests/test_feature/bin
-        ./test_feature
 
   MacOS_x86-64_Clang_JIT:
     runs-on: macos-15-intel
