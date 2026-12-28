@@ -21,7 +21,7 @@ jobs:
           - {os: ubuntu-latest, mode: asan, options: '--sanitizer address'}
           - {os: ubuntu-latest, mode: tsan, options: '--sanitizer thread'}
           - {os: ubuntu-latest, mode: aot, options: '--aot'}
-          - {os: macos-latest, mode: asan-aot, options: '--sanitizer address --aot'}
+          - {os: macos-15, mode: asan-aot, options: '--sanitizer address --aot'}
     env:
       CC: clang
       CXX: clang++

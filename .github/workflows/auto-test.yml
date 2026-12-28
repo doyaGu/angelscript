@@ -117,7 +117,7 @@ jobs:
         ./test_feature.exe
 
   MacOS_arm64_Clang:
-    runs-on: macos-latest
+    runs-on: macos-15
     strategy:
       matrix:
         build_type: [Debug, Release]
@@ -226,7 +226,7 @@ jobs:
         ./test_feature.exe
 
   MacOS_arm64_Clang_JIT:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
     - uses: actions/checkout@v4
     - name: build angelscript, JIT & test_feature
