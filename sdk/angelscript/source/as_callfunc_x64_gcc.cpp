@@ -346,7 +346,12 @@ asQWORD CallSystemFunctionNative(asCContext *context, asCScriptFunction *descr, 
 			argsType[argIndex] = x64INTARG;
 			if( parmType.GetSizeOnStackDWords() == 1 )
 			{
-				memcpy(paramBuffer + argIndex, stack_pointer, sizeof(asDWORD));
+				// Script bool slots may have unused high bytes. Clang relies on
+				// the native ABI's zero extension of bool arguments to 32 bits.
+				if( parmType.IsBooleanType() && !parmType.IsReference() && AS_SIZEOF_BOOL == 1 )
+					paramBuffer[argIndex] = *(asBYTE*)stack_pointer;
+				else
+					memcpy(paramBuffer + argIndex, stack_pointer, sizeof(asDWORD));
 				stack_pointer++;
 			}
 			else

@@ -18,6 +18,42 @@ static asIScriptFunction *g_callback = 0;
 static asIScriptFunction *GetCallback() { return g_callback; }
 static void GetCallbackGeneric(asIScriptGeneric *gen) { gen->SetReturnAddress(g_callback); }
 
+static int ConsumeBool(bool value) { return value ? 1 : 0; }
+
+static bool TestNativeBoolArguments()
+{
+	bool fail = false;
+	RET_ON_MAX_PORT;
+	// The last engine participates in the suite's generated AOT round trip.
+	for( int mode = 0; mode < 4; mode++ )
+	{
+		CJITCompiler jit(mode == 2 ? CJITCompiler::JIT_NO_DIRECT_SYSTEM_CALLS : CJITCompiler::JIT_DIRECT_SYSTEM_CALLS);
+		asIScriptEngine *engine = mode == 3 ? asCreateScriptEngine() : (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
+		engine->SetEngineProperty(asEP_INCLUDE_JIT_INSTRUCTIONS, true);
+		if( mode == 1 || mode == 2 ) engine->SetJITCompiler(&jit);
+		int r = engine->RegisterGlobalFunction("int consume(bool)", asFUNCTION(ConsumeBool), asCALL_CDECL); assert( r >= 0 );
+		asIScriptModule *mod = engine->GetModule("boolArgs", asGM_ALWAYS_CREATE);
+		mod->AddScriptSection("boolArgs", "int run(bool value) { return consume(value); }");
+		if( mod->Build() < 0 ) TEST_FAILED;
+		else
+		{
+			asIScriptContext *ctx = engine->CreateContext();
+			for( asDWORD value = 0; value < 2; value++ )
+			{
+				ctx->Prepare(mod->GetFunctionByName("run"));
+				// Only the low byte belongs to the bool. Native callers must not
+				// pass the unused bytes of its script stack slot to the host ABI.
+				*(asDWORD*)ctx->GetAddressOfArg(0) = 0x76543200 | value;
+				if( ctx->Execute() != asEXECUTION_FINISHED || ctx->GetReturnDWord() != value ) TEST_FAILED;
+			}
+			ctx->Release();
+		}
+		if( (mode == 1 || mode == 2) && (!jit.GetStatistics().functionsCompiled || jit.GetStatistics().functionsFailed) ) TEST_FAILED;
+		engine->ShutDownAndRelease();
+	}
+	return fail;
+}
+
 static bool TestFuncdefAutoHandle()
 {
 	bool fail = false;
@@ -342,6 +378,7 @@ bool TestContextTransitions()
 bool TestRegressions()
 {
 	bool fail = false;
+	fail = TestNativeBoolArguments() || fail;
 	fail = TestFuncdefAutoHandle() || fail;
 	fail = TestAOTArgumentSize() || fail;
 	fail = TestPrepareStackGrowth() || fail;

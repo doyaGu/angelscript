@@ -2110,6 +2110,7 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 	{
 	case SJITSystemCall::VALUE_VOID: retKind = RET_VOID; retType = TypeId::kVoid; break;
 	case SJITSystemCall::VALUE_I32: retKind = RET_I32; retType = TypeId::kInt32; break;
+	case SJITSystemCall::VALUE_BOOL: retKind = RET_I32; retType = AS_SIZEOF_BOOL == 1 ? TypeId::kUInt8 : TypeId::kUInt32; break;
 	case SJITSystemCall::VALUE_I64: retKind = RET_I64; retType = TypeId::kInt64; break;
 	case SJITSystemCall::VALUE_F32: retKind = RET_F32; retType = TypeId::kFloat32; break;
 	case SJITSystemCall::VALUE_F64: retKind = RET_F64; retType = TypeId::kFloat64; break;
@@ -2199,6 +2200,7 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 		case SJITSystemCall::VALUE_F64: arg.kind = ARG_F64; arg.type = TypeId::kFloat64; break;
 		case SJITSystemCall::VALUE_I64: arg.kind = ARG_I64; arg.type = TypeId::kInt64; break;
 		case SJITSystemCall::VALUE_I32: arg.kind = ARG_I32; arg.type = TypeId::kInt32; break;
+		case SJITSystemCall::VALUE_BOOL: arg.kind = ARG_I32; arg.type = AS_SIZEOF_BOOL == 1 ? TypeId::kUInt8 : TypeId::kUInt32; break;
 		default: return false;
 		}
 		if( arg.autoHandle && !GetDirectBehaviour(input.release, arg.release) )
@@ -2446,6 +2448,10 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 				// The value pushed right before is taken from its register, which
 				// spares the load waiting for the store
 				Pushed32(gpArgs[n], args[n].stackOff);
+				// A bool occupies only its low byte on the script stack. The
+				// native ABI requires the unused argument bits to be cleared.
+				if( args[n].type == TypeId::kUInt8 )
+					m_uc.and_(gpArgs[n], gpArgs[n], Imm(0xFF));
 			}
 			break;
 		case ARG_I64:
@@ -2853,6 +2859,8 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 	else if( vrLive ) switch( retKind )
 	{
 	case RET_I32:
+		if( plan.ret == SJITSystemCall::VALUE_BOOL && AS_SIZEOF_BOOL == 1 )
+			m_uc.and_(retGp, retGp, Imm(0xFF));
 		StoreVR32(retGp);
 		break;
 	case RET_I64:

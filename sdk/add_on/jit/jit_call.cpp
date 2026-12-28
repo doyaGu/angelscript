@@ -196,6 +196,7 @@ bool JIT_DescribeSystemCall(asCScriptEngine *engine, int funcId, SJITSystemCall 
 	else if( rt.IsObject() || rt.IsFuncdef() )                  return false;
 	else if( rt.IsFloatType() )                                 { call.ret = SJITSystemCall::VALUE_F32;    retSize = 1; }
 	else if( rt.IsDoubleType() )                                { call.ret = SJITSystemCall::VALUE_F64;    retSize = 2; }
+	else if( rt.IsBooleanType() )                               { call.ret = SJITSystemCall::VALUE_BOOL;   retSize = 1; }
 	else if( rt.GetSizeOnStackDWords() == 2 )                   { call.ret = SJITSystemCall::VALUE_I64;    retSize = 2; }
 	else                                                        { call.ret = SJITSystemCall::VALUE_I32;    retSize = 1; }
 	if( call.returnAutoHandle && call.ret != SJITSystemCall::VALUE_HANDLE )
@@ -245,6 +246,7 @@ bool JIT_DescribeSystemCall(asCScriptEngine *engine, int funcId, SJITSystemCall 
 		}
 		else if( pt.IsFloatType() ) { arg.kind = SJITSystemCall::VALUE_F32; size++; }
 		else if( pt.IsDoubleType() ) { arg.kind = SJITSystemCall::VALUE_F64; size += 2; }
+		else if( pt.IsBooleanType() ) { arg.kind = SJITSystemCall::VALUE_BOOL; size++; intArgs++; }
 		else if( pt.GetSizeOnStackDWords() == 2 ) { arg.kind = SJITSystemCall::VALUE_I64; size += 2; intArgs++; }
 		else { arg.kind = SJITSystemCall::VALUE_I32; size++; intArgs++; }
 		if( arg.autoHandle )

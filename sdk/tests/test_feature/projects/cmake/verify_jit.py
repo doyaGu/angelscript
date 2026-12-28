@@ -30,7 +30,7 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AS_JIT_", "AS_TEST_JIT_"))}
     env["AS_TEST_JIT_UNBUFFERED"] = "1"
-    env["ASAN_OPTIONS"] = "halt_on_error=1:abort_on_error=1"
+    env["ASAN_OPTIONS"] = "halt_on_error=1:abort_on_error=1:alloc_dealloc_mismatch=1"
     env["TSAN_OPTIONS"] = "halt_on_error=1:abort_on_error=1"
 
     def run(name, command, extra=None):
