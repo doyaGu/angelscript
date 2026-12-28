@@ -5,6 +5,7 @@
 namespace TestJIT
 {
 bool TestContextTransitions();
+bool TestNativeCallContracts();
 namespace
 {
 struct ByteValue { asBYTE value; };
@@ -198,6 +199,7 @@ bool TestAOTContracts()
 		engine->ShutDownAndRelease();
 #undef REGISTER
 	}
+	fail = TestNativeCallContracts() || fail;
 	return TestContextTransitions() || fail;
 }
 }

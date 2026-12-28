@@ -5304,14 +5304,6 @@ void asCContext::DetermineLiveObjects(asCArray<int> &liveObjects, asUINT stackLe
 			return;
 
 		pos = asUINT(m_regs.programPointer - func->scriptData->byteCode.AddressOf());
-
-		if( m_status == asEXECUTION_EXCEPTION )
-		{
-			// Don't consider the last instruction as executed, as it failed with an exception
-			// It's not actually necessary to decrease the exact size of the instruction. Just
-			// before the current position is enough to disconsider it.
-			pos--;
-		}
 	}
 	else
 	{
@@ -5321,12 +5313,19 @@ void asCContext::DetermineLiveObjects(asCArray<int> &liveObjects, asUINT stackLe
 			return;
 
 		pos = asUINT((asDWORD*)s[2] - func->scriptData->byteCode.AddressOf());
-
-		// Don't consider the last instruction as executed, as the function that was called by it
-		// is still being executed. If we consider it as executed already, then a value object
-		// returned by value would be considered alive, which it is not.
-		pos--;
 	}
+
+	// Calls can suspend at their JitEntry, before the following object lifetime
+	// marker. The entry itself doesn't change object lifetimes, so include those
+	// markers when a call returned successfully even if execution was aborted.
+	while( pos < func->scriptData->byteCode.GetLength() &&
+		*(asBYTE*)&func->scriptData->byteCode[pos] == asBC_JitEntry )
+		pos += asBCTypeSize[asBCInfo[asBC_JitEntry].type];
+
+	// An exception means the last instruction failed. In a caller frame its
+	// callee is still running, so its returned value isn't initialized either.
+	if( stackLevel > 0 || m_status == asEXECUTION_EXCEPTION )
+		pos--;
 
 	// Determine which object variables that are really live ones
 	liveObjects.SetLength(func->scriptData->variables.GetLength());

@@ -20,12 +20,76 @@ static void GetCallbackGeneric(asIScriptGeneric *gen) { gen->SetReturnAddress(g_
 
 static int ConsumeBool(bool value) { return value ? 1 : 0; }
 
-static bool TestNativeBoolArguments()
+static int g_suspendedValues = 0;
+struct SSuspendedValue
+{
+	SSuspendedValue() : value(new int(42)) { g_suspendedValues++; }
+	~SSuspendedValue() { delete value; g_suspendedValues--; }
+	int *value;
+};
+static SSuspendedValue SuspendValue()
+{
+	asGetActiveContext()->Suspend();
+	return SSuspendedValue();
+}
+static void DestructSuspendedValue(SSuspendedValue *value) { value->~SSuspendedValue(); }
+static void ConstructSuspendedValue(SSuspendedValue *value) { new(value) SSuspendedValue(); }
+static void AssignSuspendedValue(asIScriptGeneric *gen)
+{
+	SSuspendedValue *dst = static_cast<SSuspendedValue*>(gen->GetObject());
+	*dst->value = *static_cast<SSuspendedValue*>(gen->GetArgAddress(0))->value;
+	gen->SetReturnAddress(dst);
+}
+
+static bool TestSuspendedReturnCleanup(bool suiteEngine = false)
 {
 	bool fail = false;
 	RET_ON_MAX_PORT;
-	// The last engine participates in the suite's generated AOT round trip.
-	for( int mode = 0; mode < 4; mode++ )
+	for( int mode = suiteEngine ? 3 : 0; mode < (suiteEngine ? 4 : 3); mode++ )
+	{
+		CJITCompiler jit(mode == 2 ? CJITCompiler::JIT_NO_DIRECT_SYSTEM_CALLS : CJITCompiler::JIT_DIRECT_SYSTEM_CALLS);
+		asIScriptEngine *engine = mode == 3 ? asCreateScriptEngine() : (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
+		engine->SetEngineProperty(asEP_INCLUDE_JIT_INSTRUCTIONS, true);
+		if( mode == 1 || mode == 2 ) engine->SetJITCompiler(&jit);
+		COutStream messages;
+		engine->SetMessageCallback(asMETHOD(COutStream, Callback), &messages, asCALL_THISCALL);
+		int r = engine->RegisterObjectType("Value", sizeof(SSuspendedValue), asOBJ_VALUE | asOBJ_APP_CLASS_CD); assert( r >= 0 );
+		r = engine->RegisterObjectBehaviour("Value", asBEHAVE_CONSTRUCT, "void f()", asFUNCTION(ConstructSuspendedValue), asCALL_CDECL_OBJLAST); assert( r >= 0 );
+		r = engine->RegisterObjectBehaviour("Value", asBEHAVE_DESTRUCT, "void f()", asFUNCTION(DestructSuspendedValue), asCALL_CDECL_OBJLAST); assert( r >= 0 );
+		r = engine->RegisterObjectMethod("Value", "Value &opAssign(const Value &in)", asFUNCTION(AssignSuspendedValue), asCALL_GENERIC); assert( r >= 0 );
+		r = engine->RegisterGlobalFunction("Value suspendValue()", asFUNCTION(SuspendValue), asCALL_CDECL); assert( r >= 0 );
+		asIScriptModule *mod = engine->GetModule("suspendedReturn", asGM_ALWAYS_CREATE);
+		CJITCompiler *attached = static_cast<CJITCompiler*>(engine->GetJITCompiler());
+		asUINT beforeAOT = attached ? attached->GetStatistics().functionsAOT : 0;
+		mod->AddScriptSection("suspendedReturn", "void inner() { Value value = suspendValue(); } void run() { inner(); }");
+		if( mod->Build() < 0 ) TEST_FAILED;
+		else
+		{
+			if( suiteEngine && getenv("AS_JIT_REQUIRE_AOT") &&
+				(!attached || attached->GetStatistics().functionsAOT - beforeAOT != mod->GetFunctionCount()) ) TEST_FAILED;
+			for( int resume = 0; resume < 2; resume++ )
+			{
+				int before = g_suspendedValues;
+				asIScriptContext *ctx = engine->CreateContext();
+				ctx->Prepare(mod->GetFunctionByName("run"));
+				if( ctx->Execute() != asEXECUTION_SUSPENDED || g_suspendedValues != before + 1 ) TEST_FAILED;
+				if( resume ) { if( ctx->Execute() != asEXECUTION_FINISHED ) TEST_FAILED; }
+				else ctx->Abort();
+				ctx->Release();
+				if( g_suspendedValues != before ) { PRINTF("Suspended return cleanup mode %d, resume %d\n", mode, resume); TEST_FAILED; }
+			}
+		}
+		if( (mode == 1 || mode == 2) && (!jit.GetStatistics().functionsCompiled || jit.GetStatistics().functionsFailed) ) TEST_FAILED;
+		engine->ShutDownAndRelease();
+	}
+	return fail;
+}
+
+static bool TestNativeBoolArguments(bool suiteEngine = false)
+{
+	bool fail = false;
+	RET_ON_MAX_PORT;
+	for( int mode = suiteEngine ? 3 : 0; mode < (suiteEngine ? 4 : 3); mode++ )
 	{
 		CJITCompiler jit(mode == 2 ? CJITCompiler::JIT_NO_DIRECT_SYSTEM_CALLS : CJITCompiler::JIT_DIRECT_SYSTEM_CALLS);
 		asIScriptEngine *engine = mode == 3 ? asCreateScriptEngine() : (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
@@ -33,10 +97,14 @@ static bool TestNativeBoolArguments()
 		if( mode == 1 || mode == 2 ) engine->SetJITCompiler(&jit);
 		int r = engine->RegisterGlobalFunction("int consume(bool)", asFUNCTION(ConsumeBool), asCALL_CDECL); assert( r >= 0 );
 		asIScriptModule *mod = engine->GetModule("boolArgs", asGM_ALWAYS_CREATE);
+		CJITCompiler *attached = static_cast<CJITCompiler*>(engine->GetJITCompiler());
+		asUINT beforeAOT = attached ? attached->GetStatistics().functionsAOT : 0;
 		mod->AddScriptSection("boolArgs", "int run(bool value) { return consume(value); }");
 		if( mod->Build() < 0 ) TEST_FAILED;
 		else
 		{
+			if( suiteEngine && getenv("AS_JIT_REQUIRE_AOT") &&
+				(!attached || attached->GetStatistics().functionsAOT - beforeAOT != mod->GetFunctionCount()) ) TEST_FAILED;
 			asIScriptContext *ctx = engine->CreateContext();
 			for( asDWORD value = 0; value < 2; value++ )
 			{
@@ -375,9 +443,16 @@ bool TestContextTransitions()
 	return fail;
 }
 
+bool TestNativeCallContracts()
+{
+	bool fail = TestSuspendedReturnCleanup(true);
+	return TestNativeBoolArguments(true) || fail;
+}
+
 bool TestRegressions()
 {
 	bool fail = false;
+	fail = TestSuspendedReturnCleanup() || fail;
 	fail = TestNativeBoolArguments() || fail;
 	fail = TestFuncdefAutoHandle() || fail;
 	fail = TestAOTArgumentSize() || fail;
