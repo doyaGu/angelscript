@@ -1006,12 +1006,13 @@ int asCScriptObject::CopyFromAs(const asCScriptObject *other, asCObjectType *in_
 				return r;
 			}
 
+			// The handle must live until the function has returned
+			const asCScriptObject *handle = other;
 			int typeId; asDWORD flags;
 			func->GetParam(0, &typeId, &flags);
 			if( (typeId & asTYPEID_OBJHANDLE) && (flags & asTM_INREF) )
 			{
 				// The function expects a reference to a handle, so put the object in a pointer and send the reference to the pointer
-				const asCScriptObject *handle = const_cast<asCScriptObject *>(other);
 				r = ctx->SetArgAddress(0, &handle);
 			}
 			else
