@@ -3567,6 +3567,8 @@ namespace InPlaceAssigns
 		"class Derived : Base { int w; }                                          \n"
 		"class WithHandle { Base@ h; int v; }                                     \n"
 		"class Custom { int v; Custom &opAssign(const Custom &in o) { v = o.v * 2; return this; } } \n"
+		"class CustomDerived : Custom { int w; }                                  \n"
+		"CustomDerived customDerived() { CustomDerived d; d.v = 3; d.w = 4; return d; } \n"
 		"int vec()                                                                \n"
 		"{                                                                        \n"
 		"  Vec2 a(1, 2), b(3, 4);                                                 \n"
@@ -3606,7 +3608,8 @@ namespace InPlaceAssigns
 		"  w = v;                                                                 \n"
 		"  return w.v + (w.h is v.h ? 10 : 0);                                    \n"
 		"}                                                                        \n"
-		"int custom() { Custom c, d; d.v = 3; c = d; return c.v; }                \n";
+		"int custom() { Custom c, d; d.v = 3; c = d; return c.v; }                \n"
+		"int customBase() { return customDerived().v; }                           \n";
 
 	static std::string Run(asIScriptEngine *engine, CJITCompiler *jit, bool &fail)
 	{
@@ -3625,7 +3628,8 @@ namespace InPlaceAssigns
 		}
 
 		const char *decls[] = { "int vec()", "int flags()", "int big()", "int derived()", "int derivedTarget()",
-		                        "int nullSource()", "int self()", "int handles()", "int custom()" };
+		                        "int nullSource()", "int self()", "int handles()", "int custom()",
+		                        "int customBase()" };
 		std::stringstream s;
 		asIScriptContext *ctx = engine->CreateContext();
 		for( asUINT n = 0; n < sizeof(decls) / sizeof(decls[0]); n++ )
@@ -3646,7 +3650,8 @@ namespace InPlaceAssigns
 	}
 }
 
-static bool TestInPlaceAssigns()
+// Without the default copy constructors, the objects returned by value are assigned
+static bool TestInPlaceAssigns(bool copyConstructors)
 {
 	bool fail = false;
 	asDWORD envFlags = 0;
@@ -3655,10 +3660,12 @@ static bool TestInPlaceAssigns()
 		envFlags = asDWORD(strtoul(env, 0, 0)) & ~asDWORD(CJITCompiler::JIT_LOG);
 
 	asIScriptEngine *engine = (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
+	engine->SetEngineProperty(asEP_ALWAYS_IMPL_DEFAULT_COPY_CONSTRUCT, copyConstructors ? 0 : 2);
 	std::string expected = InPlaceAssigns::Run(engine, 0, fail);
 	engine->ShutDownAndRelease();
 	if( expected.find("int vec(): 3142\n") == std::string::npos || expected.find("int derived(): 5\n") == std::string::npos ||
-	    expected.find("int custom(): 6\n") == std::string::npos )
+	    expected.find("int custom(): 6\n") == std::string::npos ||
+	    expected.find(copyConstructors ? "int customBase(): 3\n" : "int customBase(): 6\n") == std::string::npos )
 	{
 		PRINTF("in-place assignments:\n%s", expected.c_str());
 		TEST_FAILED;
@@ -3671,6 +3678,7 @@ static bool TestInPlaceAssigns()
 	if( log )
 		jit.SetLogFile(log, "int vec()");
 	engine = (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
+	engine->SetEngineProperty(asEP_ALWAYS_IMPL_DEFAULT_COPY_CONSTRUCT, copyConstructors ? 0 : 2);
 	std::string actual = InPlaceAssigns::Run(engine, &jit, fail);
 	engine->ShutDownAndRelease();
 	if( actual != expected )
@@ -7889,7 +7897,8 @@ bool Test()
 	fail = TestSuspendChecks() || fail;
 	fail = TestIndexers() || fail;
 	fail = TestLentRefs() || fail;
-	fail = TestInPlaceAssigns() || fail;
+	fail = TestInPlaceAssigns(true) || fail;
+	fail = TestInPlaceAssigns(false) || fail;
 	fail = TestInPlaceConstructors() || fail;
 	fail = TestForwardedValues() || fail;
 	fail = TestMemberPointers() || fail;

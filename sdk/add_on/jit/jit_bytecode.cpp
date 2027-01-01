@@ -1571,6 +1571,13 @@ void CJITByteCode::FindInPlaceAssigns()
 		}
 		if( !unique || type == 0 || !(type->flags & asOBJ_SCRIPT_OBJECT) || !JIT_IsPlainScriptType(type) )
 			continue;
+
+		// The default assignment calls the opAssign of the base classes that declare it
+		bool isDefault = true;
+		for( const asCObjectType *base = type; base && isDefault; base = base->derivedFrom )
+			isDefault = base->beh.copy == engine->scriptTypeBehaviours.beh.copy;
+		if( !isDefault )
+			continue;
 		instr.flags |= JIT_INSTR_ASSIGN;
 		m_assigns[n] = type;
 	}
