@@ -47,6 +47,7 @@ class asCContext;
 class asCScriptEngine;
 class asCScriptFunction;
 class asCObjectType;
+class asCDataType;
 struct asSSystemFunctionInterface;
 
 int DetectCallingConvention(bool isMethod, const asSFuncPtr &ptr, int callConv, void *auxiliary, asSSystemFunctionInterface *internal);
@@ -56,6 +57,11 @@ int PrepareSystemFunctionGeneric(asCScriptFunction *func, asSSystemFunctionInter
 int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *internal, asCScriptEngine *engine);
 
 int CallSystemFunction(int id, asCContext *context);
+
+// Reads an argument that takes up one dword on the script stack. Only the first bytes
+// of the bools and the 8 and 16 bit integers are set, and the ABIs where the caller
+// extends them to 32 bits, e.g. those of Apple and Clang, need the rest as well
+asDWORD ReadDWordArg(const asCDataType &type, const asDWORD *arg);
 
 inline asPWORD FuncPtrToUInt(asFUNCTION_t func)
 {

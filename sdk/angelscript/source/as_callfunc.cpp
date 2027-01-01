@@ -556,6 +556,22 @@ int PrepareSystemFunction(asCScriptFunction *func, asSSystemFunctionInterface *i
 	return 0;
 }
 
+asDWORD ReadDWordArg(const asCDataType &type, const asDWORD *arg)
+{
+	if( type.IsPrimitive() && !type.IsReference() )
+	{
+		const bool isSigned = type.IsIntegerType();
+		switch( type.GetSizeInMemoryBytes() )
+		{
+		case 1:
+			return isSigned ? asDWORD(int(*(const signed char*)arg)) : asDWORD(*(const asBYTE*)arg);
+		case 2:
+			return isSigned ? asDWORD(int(*(const short*)arg)) : asDWORD(*(const asWORD*)arg);
+		}
+	}
+	return *arg;
+}
+
 #ifdef AS_MAX_PORTABILITY
 
 int CallSystemFunction(int id, asCContext *context)

@@ -386,7 +386,10 @@ asQWORD CallSystemFunctionNative(asCContext *context, asCScriptFunction *descr, 
 			else
 #endif
 			{
-				memcpy(&argsArray[numArgs], (void*)(args+argsPos), parmDWords * 4);
+				if( parmDWords == 1 )
+					argsArray[numArgs] = ReadDWordArg(parmType, &args[argsPos]);
+				else
+					memcpy(&argsArray[numArgs], (void*)(args+argsPos), parmDWords * 4);
 				numArgs += parmQWords;
 			}
 

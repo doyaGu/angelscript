@@ -248,7 +248,16 @@ bool JIT_DescribeSystemCall(asCScriptEngine *engine, int funcId, SJITSystemCall 
 		else if( pt.IsDoubleType() ) { arg.kind = SJITSystemCall::VALUE_F64; size += 2; }
 		else if( pt.IsBooleanType() ) { arg.kind = SJITSystemCall::VALUE_BOOL; size++; intArgs++; }
 		else if( pt.GetSizeOnStackDWords() == 2 ) { arg.kind = SJITSystemCall::VALUE_I64; size += 2; intArgs++; }
-		else { arg.kind = SJITSystemCall::VALUE_I32; size++; intArgs++; }
+		else
+		{
+			// The caller extends the narrow integers on some platforms, which takes their type
+			int bytes = pt.GetSizeInMemoryBytes();
+			if( bytes == 1 )      arg.kind = pt.IsUnsignedType() ? SJITSystemCall::VALUE_U8 : SJITSystemCall::VALUE_I8;
+			else if( bytes == 2 ) arg.kind = pt.IsUnsignedType() ? SJITSystemCall::VALUE_U16 : SJITSystemCall::VALUE_I16;
+			else                  arg.kind = SJITSystemCall::VALUE_I32;
+			size++;
+			intArgs++;
+		}
 		if( arg.autoHandle )
 		{
 			if( arg.kind != SJITSystemCall::VALUE_PTR || clean >= asUINT(cleanupCount) ) return false;

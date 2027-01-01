@@ -880,8 +880,8 @@ void CJITCppGen::EmitIndexer(asUINT idx)
 // would, and the variables are loaded again only after it, like the JIT does
 void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 {
-	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>", "bool" };
-	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "", AS_SIZEOF_BOOL == 1 ? "u8" : "u32" };
+	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>", "bool", "signed char", "asBYTE", "short", "asWORD" };
+	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "", AS_SIZEOF_BOOL == 1 ? "u8" : "u32", "i8", "u8", "i16", "u16" };
 	asUINT pos = m_pos;
 	bool obj = call.obj != SJITSystemCall::OBJ_NONE || call.thisFromStack;
 	int retOff = obj ? AS_PTR_SIZE : 0;
@@ -1020,8 +1020,8 @@ void CJITCppGen::EmitSystemCall(asUINT idx, const SJITSystemCall &call)
 // is pushed. The destination is popped and filled afterwards like asBC_ALLOC does
 void CJITCppGen::EmitConstructor(asUINT idx, const SJITSystemCall &call)
 {
-	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>", "bool" };
-	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "", AS_SIZEOF_BOOL == 1 ? "u8" : "u32" };
+	static const char *const types[] = { "void", "asDWORD", "asQWORD", "float", "double", "void*", "void*", "asBYTE", "asWORD", "asDWORD", "asQWORD", "float", "double", "aot_parts<asQWORD, 2>", "aot_parts<double, 2>", "aot_parts<asDWORD, 1>", "aot_parts<asDWORD, 2>", "aot_parts<asDWORD, 3>", "aot_parts<asDWORD, 4>", "aot_parts<float, 2>", "aot_parts<float, 3>", "aot_parts<float, 4>", "aot_parts<double, 2>", "aot_parts<double, 3>", "aot_parts<double, 4>", "bool", "signed char", "asBYTE", "short", "asWORD" };
+	static const char *const stack[] = { "", "u32", "u64", "f32", "f64", "pw", "pw", "u8", "u16", "u32", "u64", "f32", "f64", "", "", "", "", "", "", "", "", "", "", "", "", AS_SIZEOF_BOOL == 1 ? "u8" : "u32", "i8", "u8", "i16", "u16" };
 	const asUINT pos = m_pos;
 	const int P = AS_PTR_SIZE;
 

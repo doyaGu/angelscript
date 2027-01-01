@@ -2201,6 +2201,10 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 		case SJITSystemCall::VALUE_I64: arg.kind = ARG_I64; arg.type = TypeId::kInt64; break;
 		case SJITSystemCall::VALUE_I32: arg.kind = ARG_I32; arg.type = TypeId::kInt32; break;
 		case SJITSystemCall::VALUE_BOOL: arg.kind = ARG_I32; arg.type = AS_SIZEOF_BOOL == 1 ? TypeId::kUInt8 : TypeId::kUInt32; break;
+		case SJITSystemCall::VALUE_I8: arg.kind = ARG_I32; arg.type = TypeId::kInt8; break;
+		case SJITSystemCall::VALUE_U8: arg.kind = ARG_I32; arg.type = TypeId::kUInt8; break;
+		case SJITSystemCall::VALUE_I16: arg.kind = ARG_I32; arg.type = TypeId::kInt16; break;
+		case SJITSystemCall::VALUE_U16: arg.kind = ARG_I32; arg.type = TypeId::kUInt16; break;
 		default: return false;
 		}
 		if( arg.autoHandle && !GetDirectBehaviour(input.release, arg.release) )
@@ -2315,8 +2319,12 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 				}
 				n++;
 			}
-			else if( !floating && gpArgs < 8 )
+			else if( gpArgs < 8 )
 				gpArgs++;
+			else if( env.is_platform_apple() && TypeUtils::size_of(args[n].type) < 4 )
+				// Apple packs the narrow arguments on the stack by their size, while
+				// AsmJit gives them 4 bytes each, so reject those calls
+				return false;
 		}
 	}
 #else
@@ -2448,10 +2456,16 @@ bool CJITCodeGen::EmitDirectSystemCall(asUINT idx, int funcId)
 				// The value pushed right before is taken from its register, which
 				// spares the load waiting for the store
 				Pushed32(gpArgs[n], args[n].stackOff);
-				// A bool occupies only its low byte on the script stack. The
-				// native ABI requires the unused argument bits to be cleared.
-				if( args[n].type == TypeId::kUInt8 )
-					m_uc.and_(gpArgs[n], gpArgs[n], Imm(0xFF));
+				// Only the low bytes of the bools and the narrow integers are set on
+				// the script stack. The native ABI requires them extended to 32 bits
+				if( args[n].type == TypeId::kUInt8 || args[n].type == TypeId::kUInt16 )
+					m_uc.and_(gpArgs[n], gpArgs[n], Imm(args[n].type == TypeId::kUInt8 ? 0xFF : 0xFFFF));
+				else if( args[n].type == TypeId::kInt8 || args[n].type == TypeId::kInt16 )
+				{
+					int shift = args[n].type == TypeId::kInt8 ? 24 : 16;
+					m_uc.shl(gpArgs[n], gpArgs[n], Imm(shift));
+					m_uc.sar(gpArgs[n], gpArgs[n], Imm(shift));
+				}
 			}
 			break;
 		case ARG_I64:

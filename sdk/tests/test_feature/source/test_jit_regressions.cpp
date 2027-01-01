@@ -122,6 +122,64 @@ static bool TestNativeBoolArguments(bool suiteEngine = false)
 	return fail;
 }
 
+static int ConsumeNarrow(signed char a, short b, asBYTE c, asWORD d) { return a + b * 3 + c * 5 + d * 7; }
+static int ConsumeNarrowStack(int, int, int, int, int, int, int, int, signed char a, short b, asBYTE c, asWORD d, signed char e)
+{
+	return a + b * 3 + c * 5 + d * 7 + e * 11;
+}
+
+// The script stack holds only the bytes of the 8 and 16 bit integers. The native callers
+// must extend them by their sign, in registers and on the stack
+static bool TestNativeNarrowArguments(bool suiteEngine = false)
+{
+	bool fail = false;
+	RET_ON_MAX_PORT;
+	for( int mode = suiteEngine ? 3 : 0; mode < (suiteEngine ? 4 : 3); mode++ )
+	{
+		CJITCompiler jit(mode == 2 ? CJITCompiler::JIT_NO_DIRECT_SYSTEM_CALLS : CJITCompiler::JIT_DIRECT_SYSTEM_CALLS);
+		asIScriptEngine *engine = mode == 3 ? asCreateScriptEngine() : (asCreateScriptEngine)(ANGELSCRIPT_VERSION);
+		engine->SetEngineProperty(asEP_INCLUDE_JIT_INSTRUCTIONS, true);
+		if( mode == 1 || mode == 2 ) engine->SetJITCompiler(&jit);
+		int r = engine->RegisterGlobalFunction("int consume(int8, int16, uint8, uint16)", asFUNCTION(ConsumeNarrow), asCALL_CDECL); assert( r >= 0 );
+		r = engine->RegisterGlobalFunction("int consumeStack(int, int, int, int, int, int, int, int, int8, int16, uint8, uint16, int8)", asFUNCTION(ConsumeNarrowStack), asCALL_CDECL); assert( r >= 0 );
+		asIScriptModule *mod = engine->GetModule("narrowArgs", asGM_ALWAYS_CREATE);
+		CJITCompiler *attached = static_cast<CJITCompiler*>(engine->GetJITCompiler());
+		asUINT beforeAOT = attached ? attached->GetStatistics().functionsAOT : 0;
+		mod->AddScriptSection("narrowArgs",
+			"int run(int8 a, int16 b, uint8 c, uint16 d) { return consume(a, b, c, d); } \n"
+			"int runStack(int8 a, int16 b, uint8 c, uint16 d) { return consumeStack(1, 2, 3, 4, 5, 6, 7, 8, a, b, c, d, a); } \n");
+		if( mod->Build() < 0 ) TEST_FAILED;
+		else
+		{
+			if( suiteEngine && getenv("AS_JIT_REQUIRE_AOT") &&
+				(!attached || attached->GetStatistics().functionsAOT - beforeAOT != mod->GetFunctionCount()) ) TEST_FAILED;
+			asIScriptContext *ctx = engine->CreateContext();
+			for( int negative = 0; negative < 2; negative++ )
+			{
+				int a = negative ? -3 : 3, b = negative ? -300 : 300, c = negative ? 253 : 3, d = negative ? 65000 : 300;
+				for( int stack = 0; stack < 2; stack++ )
+				{
+					ctx->Prepare(mod->GetFunctionByName(stack ? "runStack" : "run"));
+					*(asDWORD*)ctx->GetAddressOfArg(0) = 0x76543200 | (a & 0xFF);
+					*(asDWORD*)ctx->GetAddressOfArg(1) = 0x76540000 | (b & 0xFFFF);
+					*(asDWORD*)ctx->GetAddressOfArg(2) = 0x76543200 | c;
+					*(asDWORD*)ctx->GetAddressOfArg(3) = 0x76540000 | d;
+					int expected = a + b * 3 + c * 5 + d * 7 + (stack ? a * 11 : 0);
+					if( ctx->Execute() != asEXECUTION_FINISHED || int(ctx->GetReturnDWord()) != expected )
+					{
+						PRINTF("Narrow arguments mode %d, negative %d, stack %d: got %d, expected %d\n", mode, negative, stack, int(ctx->GetReturnDWord()), expected);
+						TEST_FAILED;
+					}
+				}
+			}
+			ctx->Release();
+		}
+		if( (mode == 1 || mode == 2) && (!jit.GetStatistics().functionsCompiled || jit.GetStatistics().functionsFailed) ) TEST_FAILED;
+		engine->ShutDownAndRelease();
+	}
+	return fail;
+}
+
 static bool TestFuncdefAutoHandle()
 {
 	bool fail = false;
@@ -446,7 +504,8 @@ bool TestContextTransitions()
 bool TestNativeCallContracts()
 {
 	bool fail = TestSuspendedReturnCleanup(true);
-	return TestNativeBoolArguments(true) || fail;
+	fail = TestNativeBoolArguments(true) || fail;
+	return TestNativeNarrowArguments(true) || fail;
 }
 
 bool TestRegressions()
@@ -454,6 +513,7 @@ bool TestRegressions()
 	bool fail = false;
 	fail = TestSuspendedReturnCleanup() || fail;
 	fail = TestNativeBoolArguments() || fail;
+	fail = TestNativeNarrowArguments() || fail;
 	fail = TestFuncdefAutoHandle() || fail;
 	fail = TestAOTArgumentSize() || fail;
 	fail = TestPrepareStackGrowth() || fail;
